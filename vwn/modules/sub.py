@@ -150,6 +150,10 @@ def safe_label(label: str) -> str:
     return re.sub(r"[^A-Za-z0-9_-]", "", label)
 
 
+def _cdn_name(base: str, i: int, host: str) -> str:
+    return base if i == 1 else f"{base} #{i} {host}"
+
+
 def sub_filename(label: str, token: str) -> str:
     return f"{safe_label(label)}_{token}.txt"
 
@@ -199,10 +203,12 @@ def build_mihomo_proxies(
     ws_path: str = "",
     vless_encryption: str = "none",
     xhttp_cdn_mode: str = "auto",
+    cdn_hosts: list[str] | None = None,
 ) -> list[dict]:
     proxies: list[dict] = []
     enc = "" if vless_encryption in ("", "none") else vless_encryption
     cdn = connect_host != domain
+    hosts = cdn_hosts or [connect_host]
 
     # gRPC только через CDN
     if cdn and grpc_service and "grpc" not in disabled:
@@ -257,54 +263,58 @@ def build_mihomo_proxies(
 
     # XHTTP через CDN
     if cdn and xhttp_path and "xhttp" not in disabled:
-        proxies.append({
-            "name": users.get_config_name("XHTTP-CDN", label),
-            "type": "vless",
-            "server": connect_host,
-            "port": 443,
-            "uuid": uuid_val,
-            "udp": True,
-            "tls": True,
-            "servername": domain,
-            "client-fingerprint": "chrome",
-            "network": "xhttp",
-            "encryption": enc,
-            "alpn": ["h2"],
-            "xhttp-opts": {
-                "path": xhttp_path,
-                "mode": xhttp_cdn_mode or "auto",
-                "host": domain,
-                "no-grpc-header": False,
-                "x-padding-bytes": "100-1000",
-                "reuse-settings": {
-                    "max-concurrency": "16-32",
-                    "c-max-reuse-times": 0,
-                    "h-max-request-times": "600-900",
-                    "h-max-reusable-secs": "1800-3000",
-                    "h-keep-alive-period": 15,
+        name_base = users.get_config_name("XHTTP-CDN", label)
+        for i, host in enumerate(hosts, 1):
+            proxies.append({
+                "name": _cdn_name(name_base, i, host),
+                "type": "vless",
+                "server": host,
+                "port": 443,
+                "uuid": uuid_val,
+                "udp": True,
+                "tls": True,
+                "servername": domain,
+                "client-fingerprint": "chrome",
+                "network": "xhttp",
+                "encryption": enc,
+                "alpn": ["h2"],
+                "xhttp-opts": {
+                    "path": xhttp_path,
+                    "mode": xhttp_cdn_mode or "auto",
+                    "host": domain,
+                    "no-grpc-header": False,
+                    "x-padding-bytes": "100-1000",
+                    "reuse-settings": {
+                        "max-concurrency": "16-32",
+                        "c-max-reuse-times": 0,
+                        "h-max-request-times": "600-900",
+                        "h-max-reusable-secs": "1800-3000",
+                        "h-keep-alive-period": 15,
+                    },
                 },
-            },
-        })
+            })
 
     # WS только через CDN
     if cdn and ws_path and "ws" not in disabled:
-        proxies.append({
-            "name": users.get_config_name("WS", label),
-            "type": "vless",
-            "server": connect_host,
-            "port": 443,
-            "uuid": uuid_val,
-            "udp": True,
-            "tls": True,
-            "servername": domain,
-            "client-fingerprint": "chrome",
-            "network": "ws",
-            "encryption": enc,
-            "ws-opts": {
-                "path": ws_path,
-                "headers": {"Host": domain},
-            },
-        })
+        name_base = users.get_config_name("WS", label)
+        for i, host in enumerate(hosts, 1):
+            proxies.append({
+                "name": _cdn_name(name_base, i, host),
+                "type": "vless",
+                "server": host,
+                "port": 443,
+                "uuid": uuid_val,
+                "udp": True,
+                "tls": True,
+                "servername": domain,
+                "client-fingerprint": "chrome",
+                "network": "ws",
+                "encryption": enc,
+                "ws-opts": {
+                    "path": ws_path,
+                    "headers": {"Host": domain},
+                },
+            })
 
     if pub_key and short_id and "reality" not in disabled:
         dest_host = reality_dest.split(":", 1)[0]
@@ -479,10 +489,13 @@ def build_user_html_page(
     flag_cached: str = "",
     has_dns: bool = False,
     dns_data: "dict | None" = None,
+    cdn_hosts: "set[str] | None" = None,
 ) -> str:
     import html as html_lib
 
     dns_data = dns_data or {}
+    if cdn_hosts is None:
+        cdn_hosts = {connect_host} if cdn_ip else set()
     configs = []
     for line in lines:
         if not line.strip():
@@ -505,14 +518,16 @@ def build_user_html_page(
             m = re.search(r"host=([^&#]+)", line)
             host_disp = m.group(1) if m else (domain or "")
             sm = re.search(r"vless://[^@]+@([^:]+)", line)
-            cfg_cdn_ip = cdn_ip if (sm and sm.group(1) == connect_host and cdn_ip) else ""
+            host_ip = sm.group(1) if sm else ""
+            cfg_cdn_ip = host_ip if (host_ip in cdn_hosts and cdn_ip) else ""
         elif "type=ws" in line:
             cfg_type = "ws"
             proto_label = "WS + TLS"
             m = re.search(r"host=([^&#]+)", line)
             host_disp = m.group(1) if m else (domain or "")
             sm = re.search(r"vless://[^@]+@([^:]+)", line)
-            cfg_cdn_ip = cdn_ip if (sm and sm.group(1) == connect_host and cdn_ip) else ""
+            host_ip = sm.group(1) if sm else ""
+            cfg_cdn_ip = host_ip if (host_ip in cdn_hosts and cdn_ip) else ""
         else:
             cfg_type = "other"
             proto_label = "VLESS"
@@ -566,9 +581,13 @@ def build_user_html_page(
 
     configs_html = "".join(render_card(c, i) for i, c in enumerate(configs))
 
+    seen_types: list[str] = []
+    for c in configs:
+        if c["type"] in proto_tag_labels and c["type"] not in seen_types:
+            seen_types.append(c["type"])
     proto_tags = "".join(
-        f'<span class="proto-tag">{proto_tag_labels.get(c["type"], "VLESS")}</span>'
-        for c in configs if c["type"] in proto_tag_labels
+        f'<span class="proto-tag">{proto_tag_labels[t]}</span>'
+        for t in seen_types
     )
     if has_dns:
         proto_tags += '<span class="proto-tag">DNS</span>'
@@ -670,7 +689,12 @@ def build_user_sub_file(
     except (OSError, ValueError):
         pass
     cdn_ip = connect_host if connect_host != domain else ""
+    cdn_hosts: list[str] = []
+    if connect_host != domain:
+        from vwn.modules import cdn as cdn_mod
+        cdn_hosts = cdn_mod.top_ips(connect_host)
 
+    hosts = cdn_hosts or [connect_host]
     lines: list[str] = []
     disabled = get_disabled_protocols()
     enc = get_vless_encryption()
@@ -696,19 +720,23 @@ def build_user_sub_file(
     # XHTTP через CDN
     if connect_host != domain and xhttp_path and "xhttp" not in disabled:
         name_xhttp_cdn = users.get_config_name("XHTTP-CDN", label)
-        lines.append(generate_xhttp_url(
-            uuid_val, connect_host, 443, xhttp_path, domain, name_xhttp_cdn,
-            mode=xhttp_cdn_mode, extra_json=client_extra_cdn, vless_encryption=enc,
-        ))
+        for i, host in enumerate(hosts, 1):
+            name = _cdn_name(name_xhttp_cdn, i, host)
+            lines.append(generate_xhttp_url(
+                uuid_val, host, 443, xhttp_path, domain, name,
+                mode=xhttp_cdn_mode, extra_json=client_extra_cdn, vless_encryption=enc,
+            ))
 
     # WS только через CDN
     ws_path_conf = get_conf_or_none("WS_PATH") or ""
     if connect_host != domain and ws_path_conf and "ws" not in disabled:
         name_ws = users.get_config_name("WS", label)
-        lines.append(generate_ws_url(
-            uuid_val, connect_host, 443, ws_path_conf, domain, name_ws,
-            vless_encryption=enc,
-        ))
+        for i, host in enumerate(hosts, 1):
+            name = _cdn_name(name_ws, i, host)
+            lines.append(generate_ws_url(
+                uuid_val, host, 443, ws_path_conf, domain, name,
+                vless_encryption=enc,
+            ))
 
     if pub_key and short_id and "reality" not in disabled:
         dest_host = reality_dest.split(":", 1)[0]
@@ -737,7 +765,7 @@ def build_user_sub_file(
         reality_port_str, reality_dest, pub_key, short_id,
         reality_mode, xhttp_path_reality, xhttp_extra_mode,
         disabled, ws_path=ws_path_conf, vless_encryption=get_vless_encryption(),
-        xhttp_cdn_mode=xhttp_cdn_mode,
+        xhttp_cdn_mode=xhttp_cdn_mode, cdn_hosts=cdn_hosts,
     )
     write_sub_yaml(output_dir, label, token, proxies)
 
@@ -753,7 +781,7 @@ def build_user_sub_file(
         template_path, html_path, uuid_val, label, sub_url, lines,
         sub_yaml_url=sub_yaml_url,
         domain=domain, server_ip=server_ip, cdn_ip=cdn_ip,
-        connect_host=connect_host,
+        connect_host=connect_host, cdn_hosts=set(cdn_hosts),
     )
 
 

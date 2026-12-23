@@ -343,6 +343,70 @@ def find_best(mode: str, cur_ip: str = "") -> str | None:
     return result[0] if result else None
 
 
+def top_ips(current: str, count: int | None = None) -> list[str]:
+    """IPv4 для доп. ссылок/прокси: current первым, затем быстрые IP из FOUND_FILE."""
+    current = (current or "").strip()
+    if not current:
+        return []
+    try:
+        addr = ipaddress.ip_address(current)
+    except ValueError:
+        return [current]
+    if not isinstance(addr, ipaddress.IPv4Address):
+        return [current]
+    if count is None:
+        count = _conf_int("CDN_TOP_COUNT", 1)
+    count = min(max(count, 1), 10)
+    if count <= 1:
+        return [current]
+    try:
+        found = _read_lines(FOUND_FILE)
+        blacklist = set(_read_lines(BLACKLIST_FILE))
+    except (OSError, UnicodeDecodeError):
+        return [current]
+    result = [current]
+    seen = {current}
+    for line in found:
+        if len(result) >= count:
+            break
+        parts = line.split()
+        if not parts:
+            continue
+        ip = parts[0]
+        if ip in seen or ip in blacklist:
+            continue
+        try:
+            cand = ipaddress.ip_address(ip)
+        except ValueError:
+            continue
+        if not isinstance(cand, ipaddress.IPv4Address):
+            continue
+        seen.add(ip)
+        result.append(ip)
+    return result
+
+
+def _rebuild_after_scan() -> None:
+    """Пересобрать подписки после скана, если включён CDN и нужно >1 IP."""
+    try:
+        cur = Path(_connect_host_file()).read_text().strip()
+    except (OSError, UnicodeDecodeError):
+        return
+    domain = config.vwn_conf_get("DOMAIN") or ""
+    if not cur or cur == domain:
+        return
+    try:
+        addr = ipaddress.ip_address(cur)
+    except ValueError:
+        return
+    if not isinstance(addr, ipaddress.IPv4Address):
+        return
+    if _conf_int("CDN_TOP_COUNT", 1) <= 1:
+        return
+    from vwn.modules.sub import rebuild_all_sub_files
+    rebuild_all_sub_files()
+
+
 # ── Apply IP ──────────────────────────────────────────────────────
 
 def apply_ip(ip: str) -> bool:
@@ -425,6 +489,7 @@ def scan(foreground: bool = False, count: int | None = None,
     _write(FOUND_FILE, "\n".join(lines) + "\n")
     print(f"  Saved {len(results)} IPs to {FOUND_FILE}")
     print(f"  Best: {results[0][1]} ({results[0][0]}ms, {results[0][2]})")
+    _rebuild_after_scan()
     return 0
 
 
@@ -433,11 +498,16 @@ def _scan_bg(count: int, workers: int, timeout: int) -> int:
         return 1
 
     def _bg() -> None:
-        results = _scan_and_save(count, workers, timeout)
+        results = []
+        try:
+            results = _scan_and_save(count, workers, timeout)
+            if results:
+                lines = [f"{ip:<20} {ms:<6} {cc}" for ms, ip, cc in results]
+                _write(FOUND_FILE, "\n".join(lines) + "\n")
+        finally:
+            _release_lock(SCAN_LOCK)
         if results:
-            lines = [f"{ip:<20} {ms:<6} {cc}" for ms, ip, cc in results]
-            _write(FOUND_FILE, "\n".join(lines) + "\n")
-        _release_lock(SCAN_LOCK)
+            _rebuild_after_scan()
 
     t = threading.Thread(target=_bg, daemon=True)
     t.start()

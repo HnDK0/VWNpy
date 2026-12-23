@@ -15,28 +15,31 @@ def _conf_int(key: str, default: int) -> int:
 
 
 def _cdn_menu_scanner_settings() -> None:
-    keys = [("CDN_AUTOSCAN_COUNT", "Выборка (кол-во IP)"),
-            ("CDN_SCAN_PARALLEL", "Воркеры"),
-            ("CDN_SCAN_TIMEOUT", "Таймаут (сек)")]
-    defaults = [200, 40, 3]
-    vals = [str(_conf_int(k, d)) for (k, _), d in zip(keys, defaults)]
+    items = [
+        ("CDN_AUTOSCAN_COUNT", "Выборка (кол-во IP)", 200, 1, 100000),
+        ("CDN_SCAN_PARALLEL", "Воркеры", 40, 1, 100000),
+        ("CDN_SCAN_TIMEOUT", "Таймаут (сек)", 3, 1, 100000),
+        ("CDN_TOP_COUNT", "Показывать IP XHTTP/WS", 1, 1, 10),
+    ]
+    vals = [str(_conf_int(k, d)) for k, _, d, _, _ in items]
     while True:
         console.print("\n[bold]Настройки сканера[/]")
-        for i, ((k, label), v) in enumerate(zip(keys, vals), 1):
+        for i, ((_, label, _, _, _), v) in enumerate(zip(items, vals), 1):
             console.print(f"  {i}. {label}: {v}")
         console.print("  0. Назад")
         val = input("> ").strip()
         if val == "0":
             break
-        if val.isdigit() and 1 <= int(val) <= len(keys):
+        if val.isdigit() and 1 <= int(val) <= len(items):
             i = int(val) - 1
-            new_v = input(f"  {keys[i][1]} [{vals[i]}]: ").strip()
+            key, label, _, lo, hi = items[i]
+            new_v = input(f"  {label} [{vals[i]}]: ").strip()
             if not new_v:
                 continue
-            if not (new_v.isdigit() and 1 <= int(new_v) <= 100000):
-                console.print("  [red]Нужно целое число от 1 до 100000[/]")
+            if not (new_v.isdigit() and lo <= int(new_v) <= hi):
+                console.print(f"  [red]Нужно целое число от {lo} до {hi}[/]")
                 continue
-            config.vwn_conf_set(keys[i][0], str(int(new_v)))
+            config.vwn_conf_set(key, str(int(new_v)))
             vals[i] = str(int(new_v))
             console.print("  [bright_green]Сохранено[/]")
 
@@ -57,9 +60,10 @@ def manage_cdn() -> None:
         cnt = _conf_int("CDN_AUTOSCAN_COUNT", 200)
         wk = _conf_int("CDN_SCAN_PARALLEL", 40)
         to = _conf_int("CDN_SCAN_TIMEOUT", 3)
+        top = _conf_int("CDN_TOP_COUNT", 1)
         console.print("\n[bold]CDN[/]")
         console.print(f"  Режим: {mode_str}  |  Активный IP: {ip_str}{ping_str}")
-        console.print(f"  Вотчер: {w_str}  |  Кэш: {s['found_count']} IP  |  Скан: {cnt}×{wk}w/{to}s")
+        console.print(f"  Вотчер: {w_str}  |  Кэш: {s['found_count']} IP  |  Скан: {cnt}×{wk}w/{to}s  |  top={top}")
         console.print("  1. Выключить (основной домен)")
         console.print("  2. Ручной (фикс. IP/домен)")
         console.print("  3. Авто — резолв доменов")
