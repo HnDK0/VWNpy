@@ -11,25 +11,38 @@ import json
 import os
 
 from vwn.core import config
+from vwn.core.color import _err
 
 _SKIP_TAGS = {"", "block", "free", "dns-out"}
 
 
+def _read_json(path: str) -> "dict | None":
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError) as exc:
+        if os.path.isfile(path):
+            _err.print(f"mihomo: пропущен битый конфиг {path}: {exc}")
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def _configs() -> list[dict]:
-    out = []
     from vwn.core import tunnel_state
-    paths = [os.path.join(config.XRAY_DIR, name)
-             for name in config.XRAY_CONFIG_FILES]
-    for path in paths:
-        if not os.path.isfile(path):
-            continue
-        try:
-            with open(path, encoding="utf-8") as fh:
-                out.append(json.load(fh))
-        except (OSError, ValueError):
-            continue
-    out.append(tunnel_state.load())
-    return out
+    if config.core_name() == "xray":
+        out = []
+        found = False
+        for name in config.XRAY_CONFIG_FILES:
+            path = os.path.join(config.XRAY_DIR, name)
+            if not os.path.isfile(path):
+                continue
+            found = True
+            cfg = _read_json(path)
+            if cfg is not None:
+                out.append(cfg)
+        if out or found:
+            return out
+    return [tunnel_state.load_effective()]
 
 
 def _wireguard_proxy(tag: str, settings: dict) -> dict:
@@ -56,22 +69,7 @@ def _wireguard_proxy(tag: str, settings: dict) -> dict:
     return proxy
 
 
-def _vless_vmess_proxy(tag: str, protocol: str, outbound: dict) -> dict:
-    settings = outbound.get("settings", {})
-    vnext = (settings.get("vnext") or [{}])[0]
-    user = (vnext.get("users") or [{}])[0]
-    proxy = {
-        "name": tag,
-        "type": protocol,
-        "server": vnext.get("address", ""),
-        "port": vnext.get("port", 0),
-        "uuid": user.get("id", ""),
-        "udp": True,
-    }
-    if user.get("flow"):
-        proxy["flow"] = user["flow"]
-    if user.get("encryption") and user["encryption"] != "none":
-        proxy["encryption"] = user["encryption"]
+def _apply_stream_settings(proxy: dict, outbound: dict) -> None:
     stream = outbound.get("streamSettings", {}) or {}
     network = stream.get("network", "tcp")
     security = stream.get("security", "none")
@@ -110,25 +108,85 @@ def _vless_vmess_proxy(tag: str, protocol: str, outbound: dict) -> dict:
             "path": hu.get("path", "/"),
             "headers": {"Host": hu.get("host", "")},
         }
+
+
+def _vless_vmess_proxy(tag: str, protocol: str, outbound: dict) -> dict:
+    settings = outbound.get("settings", {}) or {}
+    if "vnext" in settings:
+        vnext = (settings.get("vnext") or [{}])[0]
+        user = (vnext.get("users") or [{}])[0]
+        server = vnext.get("address", "")
+        port = vnext.get("port", 0)
+        uuid = user.get("id", "")
+        flow = user.get("flow")
+        encryption = user.get("encryption")
+    else:
+        server = settings.get("address", "")
+        port = settings.get("port", 0)
+        uuid = settings.get("id", "")
+        flow = settings.get("flow")
+        encryption = settings.get("encryption")
+    proxy = {
+        "name": tag,
+        "type": protocol,
+        "server": server,
+        "port": port,
+        "uuid": uuid,
+        "udp": True,
+    }
+    if flow:
+        proxy["flow"] = flow
+    if encryption and encryption != "none":
+        proxy["encryption"] = encryption
+    if protocol == "vmess":
+        proxy["alterId"] = 0
+        proxy["cipher"] = "auto"
+    _apply_stream_settings(proxy, outbound)
+    return proxy
+
+
+def _trojan_proxy(tag: str, outbound: dict) -> dict:
+    settings = outbound.get("settings", {}) or {}
+    if "servers" in settings:
+        server = (settings.get("servers") or [{}])[0]
+    else:
+        server = settings
+    proxy = {
+        "name": tag,
+        "type": "trojan",
+        "server": server.get("address", ""),
+        "port": server.get("port", 0),
+        "password": server.get("password", ""),
+        "udp": True,
+    }
+    _apply_stream_settings(proxy, outbound)
     return proxy
 
 
 def _socks_proxy(tag: str, outbound: dict) -> dict:
-    server = (outbound.get("settings", {}).get("servers") or [{}])[0]
-    return {
+    settings = outbound.get("settings", {}) or {}
+    server = (settings.get("servers") or [{}])[0]
+    user = (server.get("users") or [{}])[0]
+    proxy = {
         "name": tag, "type": "socks5",
-        "server": server.get("address", "127.0.0.1"),
-        "port": server.get("port", 0),
-        "udp": True,
+        "server": server.get("address") or settings.get("address", "127.0.0.1"),
+        "port": server.get("port") or settings.get("port", 0),
     }
+    username = (settings.get("user") or server.get("user")
+                or user.get("user") or "")
+    password = (settings.get("pass") or server.get("pass")
+                or user.get("pass") or "")
+    if username:
+        proxy["username"] = username
+    if password:
+        proxy["password"] = password
+    return proxy
 
 
-def proxies() -> list[dict]:
-    """Уникальные outbound'ы Xray, кроме служебных."""
-    configs = _configs()
+def _proxies_from(configs: list[dict]) -> list[dict]:
     socks_by_tag: dict[str, dict] = {}
     for cfg in configs:
-        for outbound in cfg.get("outbounds", []):
+        for outbound in cfg.get("outbounds", []) or []:
             tag = outbound.get("tag", "")
             if (outbound.get("protocol") != "socks" or not tag
                     or tag in _SKIP_TAGS or tag in socks_by_tag):
@@ -138,7 +196,7 @@ def proxies() -> list[dict]:
     result: list[dict] = []
     seen: set[str] = set()
     for cfg in configs:
-        for outbound in cfg.get("outbounds", []):
+        for outbound in cfg.get("outbounds", []) or []:
             tag = outbound.get("tag", "")
             if not tag or tag in _SKIP_TAGS or tag in seen:
                 continue
@@ -151,6 +209,8 @@ def proxies() -> list[dict]:
                 proxy = _wireguard_proxy(tag, outbound.get("settings", {}))
             elif protocol in ("vless", "vmess"):
                 proxy = _vless_vmess_proxy(tag, protocol, outbound)
+            elif protocol == "trojan":
+                proxy = _trojan_proxy(tag, outbound)
             elif protocol == "freedom":
                 sockopt = ((outbound.get("settings", {}) or {}).get("sockopt")
                            or (outbound.get("streamSettings", {}) or {}).get("sockopt")
@@ -167,7 +227,7 @@ def proxies() -> list[dict]:
                     hp = dialer.split("://", 1)[1]
                     host, _, port = hp.rpartition(":")
                     proxy = {"name": tag, "type": "socks5", "server": host,
-                             "port": int(port or 0), "udp": True}
+                             "port": int(port or 0)}
                 else:
                     continue
             else:
@@ -175,6 +235,11 @@ def proxies() -> list[dict]:
             result.append(proxy)
             seen.add(tag)
     return result
+
+
+def proxies() -> list[dict]:
+    """Уникальные outbound'ы Xray, кроме служебных."""
+    return _proxies_from(_configs())
 
 
 def _domain_conds(entries: list[str]) -> list[str]:
@@ -232,10 +297,10 @@ def _rule_line(conds: list[str], target: str, no_resolve: bool = False) -> str:
     return line + (",no-resolve" if no_resolve else "")
 
 
-def rules(proxy_tags: set[str]) -> list[str]:
-    """Перевести routing.rules Xray в mihomo-правила (порядок сохраняется)."""
+def _rules_from(configs: list[dict], proxy_tags: set[str]) -> list[str]:
     result: list[str] = []
     match_rules: list[str] = []
+    warned: set[str] = set()
 
     def target_of(rule: dict) -> "str | None":
         tag = rule.get("outboundTag", "")
@@ -245,6 +310,12 @@ def rules(proxy_tags: set[str]) -> list[str]:
             return "DIRECT"
         if tag in proxy_tags:
             return tag
+        if tag and tag not in _SKIP_TAGS and tag not in warned:
+            warned.add(tag)
+            _err.print(
+                f"mihomo: правило для неизвестного outbound {tag!r} пропущено",
+                markup=False,
+            )
         return None
 
     def add(line: str) -> None:
@@ -253,13 +324,22 @@ def rules(proxy_tags: set[str]) -> list[str]:
         elif line not in result:
             result.append(line)
 
-    for cfg in _configs():
-        for rule in cfg.get("routing", {}).get("rules", []):
+    for cfg in configs:
+        for rule in cfg.get("routing", {}).get("rules", []) or []:
             target = target_of(rule)
             if not target:
                 continue
             if rule.get("protocol"):
                 # bittorrent-правила у mihomo нет
+                proto_rule = ",".join(str(p) for p in rule.get("protocol") or [])
+                key = "protocol:" + proto_rule
+                if key not in warned:
+                    warned.add(key)
+                    _err.print(
+                        f"mihomo: правило protocol={proto_rule!r} пропущено "
+                        "(не поддерживается mihomo)",
+                        markup=False,
+                    )
                 continue
 
             base: list[str] = []
@@ -298,12 +378,42 @@ def rules(proxy_tags: set[str]) -> list[str]:
     return result
 
 
+def rules(proxy_tags: set[str]) -> list[str]:
+    """Перевести routing.rules Xray в mihomo-правила (порядок сохраняется)."""
+    return _rules_from(_configs(), proxy_tags)
+
+
+def _listener_configs() -> list[dict]:
+    """Все конфиги-источники inbound'ов (включая .disabled и runtime-проекцию)."""
+    from vwn.core import tunnel_state
+    configs: list[dict] = []
+    for name in config.XRAY_CONFIG_FILES:
+        for suffix in ("", ".disabled"):
+            path = os.path.join(config.XRAY_DIR, name + suffix)
+            if not os.path.isfile(path):
+                continue
+            cfg = _read_json(path)
+            if cfg is not None:
+                configs.append(cfg)
+    runtime = tunnel_state.runtime_file()
+    if os.path.isfile(runtime):
+        cfg = _read_json(runtime)
+        if cfg is not None:
+            configs.append(cfg)
+    state_data = tunnel_state.load()
+    if state_data.get("inbounds"):
+        configs.append(state_data)
+    return configs
+
+
 def listeners() -> list[dict]:
     """SOCKS-inbound'ы Xray (WARP health-check) как mihomo listeners."""
     result = []
     seen = set()
-    for cfg in _configs():
-        for inbound in cfg.get("inbounds", []):
+    for cfg in _listener_configs():
+        for inbound in cfg.get("inbounds", []) or []:
+            if not isinstance(inbound, dict):
+                continue
             if inbound.get("protocol") != "socks":
                 continue
             key = (inbound.get("tag", ""), inbound.get("port"))
@@ -321,6 +431,7 @@ def listeners() -> list[dict]:
 
 
 def state() -> tuple[list[dict], list[str], list[dict]]:
-    px = proxies()
+    configs = _configs()
+    px = _proxies_from(configs)
     tags = {p["name"] for p in px}
-    return px, rules(tags), listeners()
+    return px, _rules_from(configs, tags), listeners()

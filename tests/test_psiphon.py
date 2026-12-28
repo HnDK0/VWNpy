@@ -192,7 +192,6 @@ def test_remove(monkeypatch, tmp_path):
 def test_add_domain(monkeypatch, tmp_path):
     from vwn.modules import _domains
     monkeypatch.setattr(psiphon.config, "XRAY_DIR", str(tmp_path))
-    monkeypatch.setattr(_domains, "XRAY_DIR", str(tmp_path))
 
     cfg = {"routing": {"rules": []}, "outbounds": [{"tag": "psiphon"}]}
     p = tmp_path / "grpc.json"
@@ -207,7 +206,6 @@ def test_add_domain(monkeypatch, tmp_path):
 def test_remove_domain(monkeypatch, tmp_path):
     from vwn.modules import _domains
     monkeypatch.setattr(psiphon.config, "XRAY_DIR", str(tmp_path))
-    monkeypatch.setattr(_domains, "XRAY_DIR", str(tmp_path))
 
     cfg = {"routing": {"rules": [
         {"type": "field", "domain": ["domain:example.com"], "outboundTag": "psiphon"},
@@ -225,7 +223,6 @@ def test_reapply_routing_global(monkeypatch, tmp_path):
     from vwn.modules import _domains
     from vwn.core import config as vc
     monkeypatch.setattr(vc, "XRAY_DIR", str(tmp_path))
-    monkeypatch.setattr(_domains, "XRAY_DIR", str(tmp_path))
     vc.vwn_conf_set("PSIPHON_TUNNEL_MODE", "Global")
 
     cfg = {"routing": {"rules": []}, "outbounds": [
@@ -249,7 +246,6 @@ def test_reapply_routing_split(monkeypatch, tmp_path):
     from vwn.modules import _domains
     from vwn.core import config as vc
     monkeypatch.setattr(vc, "XRAY_DIR", str(tmp_path))
-    monkeypatch.setattr(_domains, "XRAY_DIR", str(tmp_path))
     vc.vwn_conf_set("PSIPHON_TUNNEL_MODE", "Split")
 
     cfg = {"routing": {"rules": []}, "outbounds": [
@@ -287,3 +283,74 @@ def test_reapply_routing_no_mode(monkeypatch, tmp_path):
     with open(p) as f:
         result = json.load(f)
     assert len(result["routing"]["rules"]) == 0
+
+
+def test_install_soft_fails_when_port_not_listening(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(psiphon, "BIN", str(tmp_path / "psiphon-tunnel-core"))
+    monkeypatch.setattr(psiphon, "CONFIG", str(tmp_path / "psiphon.json"))
+    monkeypatch.setattr(psiphon, "SERVICE", str(tmp_path / "psiphon.service"))
+    monkeypatch.setattr(psiphon, "MODE_FILE", str(tmp_path / "psiphon_mode"))
+    monkeypatch.setattr(psiphon, "COUNTRY_FILE", str(tmp_path / "psiphon_country"))
+    monkeypatch.setattr(psiphon, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(psiphon, "LOG_DIR", str(tmp_path / "log"))
+    monkeypatch.setattr(psiphon.config, "XRAY_DIR", str(tmp_path))
+    monkeypatch.setattr(psiphon.time, "sleep", lambda s: None)
+    monkeypatch.setattr(psiphon.shell, "port_listening", lambda *a, **k: False)
+    class R:
+        returncode = 0
+        stdout = "x86_64"
+    monkeypatch.setattr(psiphon.shell, "run", lambda *a, **k: R())
+    added = []
+    monkeypatch.setattr(psiphon, "add_outbound", lambda *a: added.append(a))
+
+    assert psiphon.install() is False
+    assert added == []
+    assert "не запустился" in capsys.readouterr().out
+
+
+def test_install_success_adds_outbound(monkeypatch, tmp_path):
+    monkeypatch.setattr(psiphon, "BIN", str(tmp_path / "psiphon-tunnel-core"))
+    monkeypatch.setattr(psiphon, "CONFIG", str(tmp_path / "psiphon.json"))
+    monkeypatch.setattr(psiphon, "SERVICE", str(tmp_path / "psiphon.service"))
+    monkeypatch.setattr(psiphon, "MODE_FILE", str(tmp_path / "psiphon_mode"))
+    monkeypatch.setattr(psiphon, "COUNTRY_FILE", str(tmp_path / "psiphon_country"))
+    monkeypatch.setattr(psiphon, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(psiphon, "LOG_DIR", str(tmp_path / "log"))
+    monkeypatch.setattr(psiphon.config, "XRAY_DIR", str(tmp_path))
+    monkeypatch.setattr(psiphon.time, "sleep", lambda s: None)
+    monkeypatch.setattr(psiphon.shell, "port_listening", lambda *a, **k: True)
+    class R:
+        returncode = 0
+        stdout = "x86_64"
+    monkeypatch.setattr(psiphon.shell, "run", lambda *a, **k: R())
+    added = []
+    monkeypatch.setattr(psiphon, "add_outbound", lambda *a: added.append(a))
+    monkeypatch.setattr("vwn.cores.refresh.restart_active_services", lambda: None)
+
+    assert psiphon.install() is True
+    assert added == [("psiphon", "socks", psiphon.PORT)]
+
+
+def test_add_outbound_updates_existing_tag(monkeypatch, tmp_path):
+    from vwn.modules import _outbound as ob
+    monkeypatch.setattr(psiphon.config, "XRAY_DIR", str(tmp_path))
+    cfg_path = tmp_path / "grpc.json"
+    cfg = {"outbounds": [
+        {"tag": "free", "protocol": "freedom"},
+        {"tag": "psiphon", "protocol": "socks",
+         "settings": {"servers": [{"address": "127.0.0.1", "port": 1}]}},
+        {"tag": "block", "protocol": "blackhole"},
+    ]}
+    with open(cfg_path, "w") as f:
+        json.dump(cfg, f)
+
+    ob.add_outbound("psiphon", "socks", 40002)
+
+    with open(cfg_path) as f:
+        cfg2 = json.load(f)
+    ipsi = [o for o in cfg2["outbounds"] if o.get("tag") == "psiphon"]
+    assert len(ipsi) == 1
+    assert ipsi[0]["settings"]["port"] == 40002
+    assert ipsi[0]["settings"]["address"] == "127.0.0.1"
+    tags = [o["tag"] for o in cfg2["outbounds"]]
+    assert tags.index("psiphon") < tags.index("block")

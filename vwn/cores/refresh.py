@@ -38,6 +38,11 @@ def restart_active_services() -> None:
 
 
 def apply_tunnel_change() -> None:
-    """Сохранить туннели и перезапустить сервисы активного ядра."""
-    if not after_xray_config_change():
-        restart_active_services()
+    """Обновить mihomo или перезапустить сервисы активного ядра.
+
+    Состояние уже сохранено писателем (add_outbound/after_xray_config_change),
+    поэтому повторный sync здесь не нужен.
+    """
+    if refresh_if_mihomo():
+        return
+    restart_active_services()

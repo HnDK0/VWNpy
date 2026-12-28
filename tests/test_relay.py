@@ -76,7 +76,8 @@ def test_build_outbound_socks():
     ob = relay._build_outbound({"protocol": "socks", "host": "1.2.3.4", "port": 1080})
     assert ob["tag"] == "relay"
     assert ob["protocol"] == "socks"
-    assert ob["settings"]["servers"][0]["address"] == "1.2.3.4"
+    assert ob["settings"]["address"] == "1.2.3.4"
+    assert ob["settings"]["port"] == 1080
 
 
 def test_build_outbound_vless_reality():
@@ -88,6 +89,58 @@ def test_build_outbound_vless_reality():
     assert ob["protocol"] == "vless"
     assert ob["streamSettings"]["security"] == "reality"
     assert ob["streamSettings"]["realitySettings"]["serverName"] == "ex.com"
+
+
+def test_build_outbound_vless_flat_settings():
+    cfg = relay._parse_url(
+        "vless://uuid@ex.com:443?security=tls&sni=ex.com&type=tcp")
+    ob = relay._build_outbound(cfg)
+    assert ob["protocol"] == "vless"
+    assert "vnext" not in ob["settings"]
+    assert ob["settings"]["address"] == "ex.com"
+    assert ob["settings"]["port"] == 443
+    assert ob["settings"]["id"] == "uuid"
+    assert ob["settings"]["encryption"] == "none"
+
+
+def test_build_outbound_vmess_flat_settings():
+    cfg = {"protocol": "vmess", "host": "vm.example.com", "port": 443,
+           "uuid": "uuid", "user": "", "pass": "", "security": "tls",
+           "sni": "vm.example.com", "pbk": "", "sid": "", "net": "tcp",
+           "path": "/", "ws_host": "vm.example.com", "service": "",
+           "grpc_mode": "gun"}
+    ob = relay._build_outbound(cfg)
+    assert ob["protocol"] == "vmess"
+    assert "vnext" not in ob["settings"]
+    assert ob["settings"]["address"] == "vm.example.com"
+    assert ob["settings"]["port"] == 443
+    assert ob["settings"]["id"] == "uuid"
+    assert ob["settings"]["security"] == "auto"
+
+
+def test_parse_and_build_trojan():
+    cfg = relay._parse_url(
+        "trojan://secret@ex.com:443?security=tls&sni=ex.com&type=tcp")
+    assert cfg["protocol"] == "trojan"
+    assert cfg["uuid"] == "secret"
+    ob = relay._build_outbound(cfg)
+    assert ob["protocol"] == "trojan"
+    assert "vnext" not in ob["settings"]
+    assert "servers" not in ob["settings"]
+    assert ob["settings"]["address"] == "ex.com"
+    assert ob["settings"]["port"] == 443
+    assert ob["settings"]["password"] == "secret"
+
+
+def test_socks_credentials_preserved():
+    cfg = relay._parse_url("socks5://user%40x:pa%3Ass@1.2.3.4:1080")
+    assert cfg["user"] == "user@x"
+    assert cfg["pass"] == "pa:ss"
+    ob = relay._build_outbound(cfg)
+    assert ob["settings"]["address"] == "1.2.3.4"
+    assert ob["settings"]["port"] == 1080
+    assert ob["settings"]["user"] == "user@x"
+    assert ob["settings"]["pass"] == "pa:ss"
 
 
 def test_configure(monkeypatch, tmp_path):
@@ -139,7 +192,8 @@ def test_remove(monkeypatch, tmp_path):
 
 def test_add_domain(monkeypatch, tmp_path):
     from vwn.modules import _domains
-    monkeypatch.setattr(_domains, "XRAY_DIR", str(tmp_path))
+    from vwn.core import config as vc
+    monkeypatch.setattr(vc, "XRAY_DIR", str(tmp_path))
 
     cfg = {"routing": {"rules": []}, "outbounds": [{"tag": "relay"}]}
     p = tmp_path / "grpc.json"
@@ -153,7 +207,8 @@ def test_add_domain(monkeypatch, tmp_path):
 
 def test_remove_domain(monkeypatch, tmp_path):
     from vwn.modules import _domains
-    monkeypatch.setattr(_domains, "XRAY_DIR", str(tmp_path))
+    from vwn.core import config as vc
+    monkeypatch.setattr(vc, "XRAY_DIR", str(tmp_path))
 
     cfg = {"routing": {"rules": [
         {"type": "field", "domain": ["domain:example.com"], "outboundTag": "relay"},
@@ -172,7 +227,6 @@ def test_reapply_routing_global(monkeypatch, tmp_path):
     from vwn.core import config as vc
     monkeypatch.setattr(vc, "XRAY_DIR", str(tmp_path))
     monkeypatch.setattr(relay, "CONFIG", str(tmp_path / "relay.json"))
-    monkeypatch.setattr(_domains, "XRAY_DIR", str(tmp_path))
     vc.vwn_conf_set("RELAY_TUNNEL_MODE", "Global")
 
     with open(tmp_path / "relay.json", "w") as f:
@@ -202,7 +256,6 @@ def test_reapply_routing_split(monkeypatch, tmp_path):
     from vwn.core import config as vc
     monkeypatch.setattr(vc, "XRAY_DIR", str(tmp_path))
     monkeypatch.setattr(relay, "CONFIG", str(tmp_path / "relay.json"))
-    monkeypatch.setattr(_domains, "XRAY_DIR", str(tmp_path))
     vc.vwn_conf_set("RELAY_TUNNEL_MODE", "Split")
 
     with open(tmp_path / "relay.json", "w") as f:

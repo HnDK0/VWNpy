@@ -12,6 +12,9 @@ def _isolate_config(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "XRAY_DIR", str(tmp_path / "xray"))
     monkeypatch.setattr(config, "MIHOMO_DIR", str(tmp_path / "mihomo"))
     monkeypatch.setattr(config, "KEYSTORE", str(tmp_path / "xray" / "keys.env"))
+    # Не зависеть от установленного в системе xray (он строго валидирует
+    # тестовые заглушки ключей вроде "PRIV").
+    monkeypatch.setattr(config, "XRAY_BIN", str(tmp_path / "xray-bin"))
 
 
 @pytest.fixture(autouse=True)

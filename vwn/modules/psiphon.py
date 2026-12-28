@@ -5,7 +5,8 @@ import re
 import time
 
 from vwn.core import config, shell
-from vwn.modules._outbound import add_outbound, remove_outbound
+from vwn.core.color import console
+from vwn.modules._outbound import add_outbound, read_cfg, remove_outbound
 
 PORT = 40002
 TAG = "psiphon"
@@ -110,7 +111,7 @@ def _write_config(country: str = "", upstream: str = "") -> None:
         f.write(country + "\n")
 
 
-def _setup_service() -> None:
+def _setup_service() -> bool:
     os.makedirs(LOG_DIR, exist_ok=True)
     os.makedirs(DATA_DIR, exist_ok=True)
     if shell.run(["id", USER], check=False, capture=True).returncode != 0:
@@ -139,29 +140,36 @@ WantedBy=multi-user.target
     shell.run(["systemctl", "daemon-reload"], check=False)
     shell.run(["systemctl", "enable", "psiphon"], check=False)
     shell.run(["systemctl", "restart", "psiphon"], check=False)
-    for _ in range(6):
+    for _ in range(15):
         if shell.port_listening(PORT):
             break
         time.sleep(2)
+    if not (shell.service_active("psiphon") and shell.port_listening(PORT)):
+        console.print("[yellow]Psiphon не запустился (сервис неактивен или порт "
+                      f"{PORT} не слушает) — outbound не добавлен[/]")
+        return False
+    return True
 
 
-
-
-
-def install(country: str = "", tunnel_mode: str = "plain") -> None:
+def install(country: str = "", tunnel_mode: str = "plain") -> bool:
     if not os.path.isfile(BIN):
         url = _bin_url()
-        shell.run(["curl", "-fL", "-o", BIN, url], timeout=120)
-        shell.run(["chmod", "+x", BIN])
+        shell.run(["curl", "-fL", "-o", BIN, url], timeout=120, check=True)
+        shell.run(["chmod", "+x", BIN], check=True)
     upstream = "socks5://127.0.0.1:40000" if tunnel_mode == "warp" else ""
     with open(MODE_FILE, "w") as f:
         f.write(tunnel_mode)
     _write_config(country, upstream)
-    _setup_service()
+    if not _setup_service():
+        return False
     add_outbound(TAG, "socks", PORT)
-    from vwn.cores.refresh import restart_active_services
-    restart_active_services()
+    from vwn.core import config as _cfg
+    if _cfg.core_name() != "mihomo":
+        # add_outbound уже обновил mihomo; рестарт нужен только Xray
+        from vwn.cores.refresh import restart_active_services
+        restart_active_services()
     time.sleep(3)
+    return True
 
 
 def change_country(country: str) -> None:
@@ -185,11 +193,14 @@ def remove() -> None:
         if os.path.isdir(d):
             shell.run(["rm", "-rf", d], check=False)
     shell.run(["systemctl", "daemon-reload"], check=False)
+    config.vwn_conf_del("PSIPHON_TUNNEL_MODE")
     remove_outbound(TAG)
     from vwn.modules._domains import remove_file as _rmd
     _rmd(TAG)
-    from vwn.cores.refresh import restart_active_services
-    restart_active_services()
+    from vwn.core import config as _cfg
+    if _cfg.core_name() != "mihomo":
+        from vwn.cores.refresh import restart_active_services
+        restart_active_services()
 
 
 def add_domain(domain: str) -> bool:
@@ -210,54 +221,51 @@ def list_domains() -> list[str]:
 def reapply_routing() -> None:
     """Повторно применить outbound + routing rule для Psiphon (после rebuild_configs)."""
     from vwn.core import config as _cfg
-    mode = _cfg.vwn_conf_get("PSIPHON_TUNNEL_MODE") or ""
-    if not mode:
-        return
-    from vwn.modules._outbound import _paths
+    from vwn.core.atomic import write_atomic
+    from vwn.modules._outbound import _paths, add_outbound, has_outbound, is_installed
     from vwn.modules.tunnels import insert_before_catchall
     from vwn.modules._domains import list_domains as _ld
-    # ponytail: если outbound нет (rebuild перезаписал конфиги) — добавляем
-    has_outbound = False
-    for path in _paths():
-        if not os.path.isfile(path):
-            continue
-        with open(path) as f:
-            cfg = json.load(f)
-        if any(o.get("tag") == TAG for o in cfg.get("outbounds", [])):
-            has_outbound = True
-            break
-    if not has_outbound:
+    mode = _cfg.vwn_conf_get("PSIPHON_TUNNEL_MODE") or ""
+    if not (os.path.isfile(BIN) or is_installed(TAG)):
+        return
+    if not has_outbound(TAG):
         add_outbound(TAG, "socks", PORT)
-    domains = _ld(TAG) if mode == "Split" else []
-    if mode == "Split" and not domains:
-        domains = ["whoer.net"]
+    rule = None
     if mode == "Global":
         rule = {"type": "field", "port": "0-65535", "outboundTag": TAG}
-    else:
-        domains_json = [f"domain:{d}" for d in domains]
-        rule = {"type": "field", "domain": domains_json, "outboundTag": TAG}
+    elif mode == "Split":
+        domains = _ld(TAG)
+        if not domains:
+            domains = ["whoer.net"]
+        rule = {"type": "field", "domain": [f"domain:{d}" for d in domains],
+                "outboundTag": TAG}
     for path in _paths():
         if not os.path.isfile(path):
             continue
-        with open(path) as f:
-            cfg = json.load(f)
+        cfg = read_cfg(path)
+        if cfg is None:
+            continue
         rules = cfg.setdefault("routing", {}).setdefault("rules", [])
-        rules = [r for r in rules
-                 if not (r.get("outboundTag") == TAG and "inboundTag" not in r)]
-        insert_before_catchall(rules, rule)
-        cfg["routing"]["rules"] = rules
-        with open(path, "w") as f:
-            json.dump(cfg, f, indent=2, ensure_ascii=False)
+        new_rules = [r for r in rules
+                     if not (r.get("outboundTag") == TAG and "inboundTag" not in r)]
+        if rule:
+            insert_before_catchall(new_rules, rule)
+        if new_rules != rules:
+            cfg["routing"]["rules"] = new_rules
+            write_atomic(path, json.dumps(cfg, indent=2, ensure_ascii=False))
     from vwn.cores.refresh import after_xray_config_change
     after_xray_config_change()
 
 
-def status() -> dict:
-    active = shell.service_active("psiphon")
+def status(active: "bool | None" = None) -> dict:
+    if active is None:
+        active = shell.service_active("psiphon")
     country = ""
     if os.path.isfile(COUNTRY_FILE):
-        country = open(COUNTRY_FILE).read().strip()
+        with open(COUNTRY_FILE) as f:
+            country = f.read().strip()
     mode = "plain"
     if os.path.isfile(MODE_FILE):
-        mode = open(MODE_FILE).read().strip()
+        with open(MODE_FILE) as f:
+            mode = f.read().strip()
     return {"active": active, "country": country, "mode": mode, "port": PORT}

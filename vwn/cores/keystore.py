@@ -76,7 +76,8 @@ def migrate_from_xray_configs() -> None:
                 key = ""
             if key:
                 config.vwn_conf_set("REALITY_PRIVKEY", key)
-    for key in ("REALITY_PUBKEY", "SHORT_ID", "VLESS_DECRYPTION", "VLESS_ENCRYPTION"):
+    for key in ("REALITY_PRIVKEY", "REALITY_PUBKEY", "SHORT_ID",
+                "VLESS_DECRYPTION", "VLESS_ENCRYPTION"):
         if not config.vwn_conf_get(key):
             value = _read_legacy().get(key)
             if value:

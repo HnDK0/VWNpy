@@ -2,12 +2,19 @@
 
 import re
 
+# Обычные DNS-имена и punycode-метки (xn--...), в т.ч. TLD. Raw Unicode не
+# принимаем: IDN должен быть заранее переведён в punycode (idna).
 DOMAIN_RE = re.compile(
-    r"^(?=.{1,253}$)([A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?\.)+[A-Za-z]{2,}$"
+    r"^(?=.{1,253}$)(?:[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?\.)+"
+    r"(?:[A-Za-z]{2,}|xn--[A-Za-z0-9-]{1,59}[A-Za-z0-9])$"
 )
 # ИСПРАВЛЕНИЕ бага 2.1: оригинал требовал пробел после 1-го символа хоста
 # (^https://[a-zA-Z0-9] ) и всегда падал. Корректный шаблон без пробела.
-URL_RE = re.compile(r"^https://[A-Za-z0-9._/-]+$")
+_URL_LABEL = r"[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?"
+URL_RE = re.compile(
+    r"^https://" + _URL_LABEL + r"(?:\." + _URL_LABEL + r")*"
+    r"(?:/[A-Za-z0-9._/-]*)?$"
+)
 PORT_RE = re.compile(r"^[0-9]+$")
 # serviceName gRPC — ОДИН сегмент пути: без "/" (Xray считает имя с ведущим "/"
 # собственным путём), без пробелов и символов, требующих экранирования в URL/nginx.
@@ -15,7 +22,7 @@ GRPC_SERVICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 
 
 def validate_port(value, min_v: int = 1, max_v: int = 65535) -> int:
-    if not PORT_RE.match(str(value)):
+    if not PORT_RE.fullmatch(str(value)):
         raise ValueError(f"Порт должен быть числом: {value!r}")
     v = int(value)
     if not (min_v <= v <= max_v):
@@ -24,7 +31,7 @@ def validate_port(value, min_v: int = 1, max_v: int = 65535) -> int:
 
 
 def validate_domain(value: str) -> str:
-    if not DOMAIN_RE.match(value or ""):
+    if not DOMAIN_RE.fullmatch(value or ""):
         raise ValueError(f"Некорректный домен: {value!r}")
     return value
 
@@ -32,14 +39,14 @@ def validate_domain(value: str) -> str:
 def validate_grpc_service(value: str) -> str:
     """Нормализовать и проверить serviceName gRPC ("/name/" → "name")."""
     name = (value or "").strip().strip("/")
-    if not GRPC_SERVICE_RE.match(name):
+    if not GRPC_SERVICE_RE.fullmatch(name):
         raise ValueError(
             f"Некорректный serviceName: {value!r} (латиница, цифры, _ . -; до 64 символов)")
     return name
 
 
 def validate_url(value: str) -> str:
-    if not URL_RE.match(value or ""):
+    if not URL_RE.fullmatch(value or ""):
         raise ValueError(f"URL должен быть https://... : {value!r}")
     return value
 

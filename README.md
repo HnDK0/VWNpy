@@ -32,8 +32,8 @@ vwn core update --version v1.19.33
 vwn core rollback
 ```
 
-- **Xray** — полный набор: Reality/XHTTP/gRPC/WS, VLESS Encryption, MPTCP (`sockopt.tcpMptcp`), блокировка BitTorrent.
-- **mihomo** — те же Reality/XHTTP/gRPC/WS и VLESS Encryption; MPTCP только outbound, отдельного правила BitTorrent нет. Ограничения видны в `vwn core status`.
+- **Xray** — полный набор: Reality/XHTTP/gRPC/WS, VLESS Encryption, блокировка BitTorrent.
+- **mihomo** — те же Reality/XHTTP/gRPC/WS и VLESS Encryption; отдельного правила BitTorrent нет. Ограничения видны в `vwn core status`.
 - Подписки не меняются: `vless://` и mihomo-YAML ядро-независимы.
 - Конфиги ядра — генерируемые артефакты: Xray JSON / mihomo YAML. Источник истины — `vwn.conf` + `users.conf`.
 
@@ -257,9 +257,9 @@ vwn close-80               Закрыть порт 80 в UFW (хук acme.sh)
 
 | Путь | Назначение |
 |------|-----------|
-| `/usr/local/etc/xray/vwn.conf` | главный конфиг VWN (ключ=значение, chmod 600) |
-| `/usr/local/etc/xray/users.conf` | пользователи: `UUID\|label\|token` |
-| `/usr/local/etc/xray/xray-reality.json` | конфиг Xray Reality (443) |
+| `/usr/local/etc/xray/vwn.conf` | главный конфиг VWN (ключ=значение, 0600 root) |
+| `/usr/local/etc/xray/users.conf` | пользователи: `UUID\|label\|token` (0600 root) |
+| `/usr/local/etc/xray/xray-reality.json` | конфиг Xray Reality (443), JSON Xray — 0640 root:xray |
 | `/usr/local/etc/xray/grpc.json` | конфиг Xray gRPC (50001) |
 | `/usr/local/etc/xray/xhttp.json` | конфиг Xray XHTTP (50002) |
 | `/usr/local/etc/xray/sub/` | подписки: `.txt` (base64) + `.html` (QR) |
@@ -311,6 +311,7 @@ vwn close-80               Закрыть порт 80 в UFW (хук acme.sh)
 | `/etc/sysctl.d/99-vwn-ipv6.conf` | отключение IPv6 |
 | `/etc/sysctl.conf` | BBR и прочие sysctl |
 | `/etc/ssh/sshd_config` | SSH (порт) |
+| `/etc/ssh/sshd_config.d/00-vwn.conf` | SSH hardening drop-in (PasswordAuthentication и т.п.) |
 | `/etc/logrotate.d/xray` | ротация логов Xray |
 | `/etc/cron.d/acme-renew`, `clear-logs` | cron-задачи |
 | `/etc/tor/torrc` | Tor |
@@ -323,7 +324,7 @@ vwn close-80               Закрыть порт 80 в UFW (хук acme.sh)
 
 ```bash
 pip install -e .
-pytest                          # 184 локальных теста
+pytest                          # 688 локальных тестов
 ```
 
 ## Сборка wheel

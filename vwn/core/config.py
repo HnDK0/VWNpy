@@ -4,6 +4,8 @@ import base64
 import os
 import re
 
+from vwn.core.atomic import write_atomic
+
 XRAY_DIR = "/usr/local/etc/xray"
 XRAY_BIN = "/usr/local/bin/xray"
 
@@ -20,6 +22,15 @@ CERT_DIR = "/etc/nginx/cert"
 
 def connect_host_file_path() -> str:
     return os.path.join(XRAY_DIR, "connect_host")
+
+
+def connect_host() -> str:
+    """Хост подключения CDN из connect_host (пусто, если файла нет)."""
+    try:
+        with open(connect_host_file_path(), encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
 
 # Внутренние порты (loopback, в UFW не идут)
 NGINX_LOOPBACK_PORT = 8443
@@ -43,42 +54,57 @@ KEYSTORE = os.path.join(XRAY_DIR, "keys.env")
 
 KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _B64_PREFIX = "@b64:"
+_CONF_CACHE: "tuple[tuple, dict[str, str]] | None" = None
+
+
+def _read_conf_values(path: str) -> "dict[str, str] | None":
+    global _CONF_CACHE
+    try:
+        st = os.stat(path)
+    except OSError:
+        _CONF_CACHE = None
+        return None
+    key = (path, st.st_ino, st.st_mtime_ns, st.st_size)
+    if _CONF_CACHE is not None and _CONF_CACHE[0] == key:
+        return _CONF_CACHE[1]
+    values: dict[str, str] = {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.rstrip("\n")
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                values[k] = v.strip()
+    except OSError:
+        _CONF_CACHE = None
+        return None
+    _CONF_CACHE = (key, values)
+    return values
 
 
 def vwn_conf_get(key: str) -> "str | None":
     """Прочитать значение из vwn.conf (с декодом @b64)."""
-    if not os.path.isfile(vwn_conf_path()):
+    values = _read_conf_values(vwn_conf_path())
+    if values is None:
         return None
-    with open(vwn_conf_path(), encoding="utf-8") as fh:
-        for raw in fh:
-            line = raw.rstrip("\n")
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, _, v = line.partition("=")
-            if k == key:
-                v = v.strip()
-                if v.startswith(_B64_PREFIX):
-                    try:
-                        return base64.b64decode(v[len(_B64_PREFIX):]).decode("utf-8")
-                    except Exception:
-                        return v[len(_B64_PREFIX):]
-                return v
-    return None
+    v = values.get(key)
+    if v is None:
+        return None
+    if v.startswith(_B64_PREFIX):
+        try:
+            return base64.b64decode(v[len(_B64_PREFIX):]).decode("utf-8")
+        except Exception as exc:
+            from vwn.core.color import _err
+            _err.print(f"vwn.conf: повреждённое значение @b64 для {key}: {exc}")
+            return None
+    return v
 
 
 def _write_conf_lines(lines: "list[str]") -> None:
-    os.makedirs(os.path.dirname(vwn_conf_path()), exist_ok=True)
-    tmp = f"{vwn_conf_path()}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-    try:
-        os.fchmod(fd, 0o600)
-    except BaseException:
-        os.close(fd)
-        raise
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write("\n".join(lines) + ("\n" if lines else ""))
-    os.replace(tmp, vwn_conf_path())
-    os.chmod(vwn_conf_path(), 0o600)
+    global _CONF_CACHE
+    write_atomic(vwn_conf_path(), "\n".join(lines) + ("\n" if lines else ""))
+    _CONF_CACHE = None
 
 
 def vwn_conf_set(key: str, value: str) -> None:

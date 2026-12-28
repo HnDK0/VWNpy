@@ -2,13 +2,15 @@ import os
 import re
 import time
 
-from vwn.core import config, shell
+from vwn.core import config, shell, system
+from vwn.core.color import console
 from vwn.modules._outbound import add_outbound, remove_outbound
 
 PORT = 40003
 CONTROL_PORT = 40004
 TAG = "tor"
 CONFIG = "/etc/tor/torrc"
+COOKIE_FILE = "/var/lib/tor/control_auth_cookie"
 DOMAINS_FILE = "/usr/local/etc/xray/tor_domains.txt"
 REPO_FILE = "/etc/apt/sources.list.d/tor.list"
 KEYRING = "/usr/share/keyrings/tor-archive-keyring.gpg"
@@ -46,11 +48,19 @@ def _codename():
     return ""
 
 
+def _pm_install(*pkgs, check=False, timeout=180):
+    _, pm = system._pm()
+    return _runcmd(pm["install"] + list(pkgs), check=check, timeout=timeout)
+
+
 def _add_official_repo():
+    name, pm = system._pm()
+    if name != "apt":
+        return False
     cn = _codename()
     if not cn or os.path.isfile(REPO_FILE):
         return False
-    _runcmd(["apt-get", "install", "-y", "apt-transport-https", "gpg"], check=False)
+    _runcmd(pm["install"] + ["apt-transport-https", "gpg"], check=False)
     _runcmd(["curl", "-fL",
              "https://deb.torproject.org/torproject.org/"
              "A3C4F0F979CAA22CDBA8F512EE8CBC9E886DDD89.asc",
@@ -61,73 +71,84 @@ def _add_official_repo():
     with open(REPO_FILE, "w") as f:
         f.write(f"deb [signed-by={KEYRING}] https://deb.torproject.org/torproject.org {cn} main\n")
         f.write(f"deb-src [signed-by={KEYRING}] https://deb.torproject.org/torproject.org {cn} main\n")
-    _runcmd(["apt-get", "update"], check=False)
+    _runcmd(pm["update"], check=False)
     return True
 
 
 def _install_direct():
-    _runcmd(["apt-get", "install", "-y", "tor"], timeout=180)
-    _runcmd(["apt-get", "install", "-y", "tor-geoipdb"], check=False)
+    _pm_install("tor", check=True, timeout=180)
+    _pm_install("tor-geoipdb", check=False)
 
 
-def install(country: str = "") -> None:
+def install(country: str = "") -> bool:
     # Если tor уже стоит — пакеты не ставим, но страну и конфиг всё равно применяем
     # (раньше при повторной «Установке» выбранная страна молча игнорировалась).
     if not shell.run(["which", "tor"], capture=True, check=False).stdout.strip():
         _add_official_repo()
-        r = _runcmd(["apt-get", "install", "-y", "tor", "deb.torproject.org-keyring"],
-                    check=False, timeout=180)
+        r = _pm_install("tor", "deb.torproject.org-keyring",
+                        check=False, timeout=180)
         if r.returncode != 0:
             _install_direct()
-        _runcmd(["apt-get", "install", "-y", "tor-geoipdb"], check=False)
+        _pm_install("tor-geoipdb", check=False)
     _write_config(country)
     _runcmd(["systemctl", "enable", "tor"])
     _runcmd(["systemctl", "restart", "tor"])
-    for _ in range(6):
+    for _ in range(15):
         if shell.port_listening(PORT):
             break
         time.sleep(2)
+    if not (shell.service_active("tor") and shell.port_listening(PORT)):
+        console.print("[yellow]Tor не запустился (сервис неактивен или порт "
+                      f"{PORT} не слушает) — outbound не добавлен[/]")
+        return False
     add_outbound(TAG, "socks", PORT)
-    from vwn.cores.refresh import apply_tunnel_change
-    apply_tunnel_change()
+    from vwn.core import config as _cfg
+    if _cfg.core_name() != "mihomo":
+        from vwn.cores.refresh import apply_tunnel_change
+        apply_tunnel_change()
+    return True
 
 
 def upgrade() -> None:
     _add_official_repo()
-    _runcmd(["apt-get", "install", "-y", "--only-upgrade", "tor", "tor-geoipdb"],
-            check=False)
-    _runcmd(["apt-get", "install", "-y", "tor", "tor-geoipdb"], check=False)
+    _pm_install("tor", "tor-geoipdb", check=False)
     _runcmd(["systemctl", "restart", "tor"])
 
 
 def remove() -> None:
     _runcmd(["systemctl", "stop", "tor"], check=False)
     _runcmd(["systemctl", "disable", "tor"], check=False)
+    config.vwn_conf_del("TOR_TUNNEL_MODE")
     remove_outbound(TAG)
     if os.path.isfile(CONFIG):
         os.remove(CONFIG)
     if os.path.isfile(DOMAINS_FILE):
         os.remove(DOMAINS_FILE)
-    _runcmd(["apt-get", "remove", "-y", "tor"], timeout=60, check=False)
-    from vwn.cores.refresh import apply_tunnel_change
-    apply_tunnel_change()
+    _, pm = system._pm()
+    _runcmd(pm["remove"] + ["tor"], timeout=60, check=False)
+    from vwn.core import config as _cfg
+    if _cfg.core_name() != "mihomo":
+        from vwn.cores.refresh import apply_tunnel_change
+        apply_tunnel_change()
 
 
-def status() -> dict:
-    active = shell.service_active("tor")
+def status(active: "bool | None" = None) -> dict:
+    if active is None:
+        active = shell.service_active("tor")
     country = ""
     bridges = False
     bridge_count = 0
     if os.path.isfile(CONFIG):
-        for line in open(CONFIG):
-            if line.startswith("ExitNodes"):
-                m = __import__("re").search(r"\{(\w+)\}", line)
-                if m:
-                    country = m.group(1)
-            if line.startswith("UseBridges 1"):
-                bridges = True
-            if line.startswith("Bridge "):
-                bridge_count += 1
+        with open(CONFIG) as f:
+            for line in f:
+                if line.startswith("ExitNodes"):
+                    m = re.search(r"\{(\w+)\}", line)
+                    if m:
+                        country = m.group(1)
+                if line.startswith("UseBridges 1"):
+                    bridges = True
+                if line.startswith("Bridge "):
+                    bridge_count += 1
     return {"active": active, "country": country, "port": PORT,
             "bridges": bridges, "bridge_count": bridge_count}
 
@@ -139,9 +160,27 @@ def change_country(country: str) -> None:
 
 def renew_circuit() -> None:
     import socket
-    s = socket.create_connection(("127.0.0.1", CONTROL_PORT), timeout=5)
-    s.sendall(b'AUTHENTICATE ""\r\nSIGNAL NEWNYM\r\nQUIT\r\n')
-    s.close()
+    if os.path.isfile(COOKIE_FILE):
+        with open(COOKIE_FILE, "rb") as f:
+            auth = f.read().hex()
+        auth_cmd = f"AUTHENTICATE {auth}\r\n"
+    else:
+        # Tor с CookieAuthentication 0 (или без cookie-файла) принимает пустой AUTHENTICATE.
+        auth_cmd = "AUTHENTICATE\r\n"
+    with socket.create_connection(("127.0.0.1", CONTROL_PORT), timeout=5) as s:
+        with s.makefile("rb") as f:
+            s.sendall(auth_cmd.encode())
+            reply = f.readline().decode("utf-8", "replace").strip()
+            if not reply.startswith("250"):
+                raise RuntimeError(f"tor control authentication failed: {reply}")
+            s.sendall(b"SIGNAL NEWNYM\r\n")
+            reply = f.readline().decode("utf-8", "replace").strip()
+            if not reply.startswith("250"):
+                raise RuntimeError(f"tor NEWNYM failed: {reply}")
+        try:
+            s.sendall(b"QUIT\r\n")
+        except OSError:
+            pass
 
 
 def check_ip() -> dict:
@@ -168,7 +207,7 @@ def check_ip() -> dict:
                               capture_output=True, text=True, check=False)
         except FileNotFoundError:
             return result
-        m = __import__("re").search(r'"iso_code":\s+"([A-Z]{2})"', r.stdout or "")
+        m = re.search(r'"iso_code":\s+"([A-Z]{2})"', r.stdout or "")
         result["country"] = m.group(1) if m else ""
     return result
 
@@ -178,10 +217,10 @@ def check_ip() -> dict:
 def install_obfs4() -> bool:
     if shell.run(["which", "obfs4proxy"], capture=True, check=False).stdout.strip():
         return True
-    r = _runcmd(["apt-get", "install", "-y", "obfs4proxy"], check=False)
+    r = _pm_install("obfs4proxy", check=False)
     if r.returncode == 0:
         return True
-    r = _runcmd(["apt-get", "install", "-y", "lyrebird"], check=False)
+    r = _pm_install("lyrebird", check=False)
     return r.returncode == 0
 
 
@@ -190,7 +229,7 @@ def add_bridges(bridge_type: str, bridges: list[str]) -> bool:
         if not install_obfs4():
             return False
     if bridge_type == "snowflake":
-        _runcmd(["apt-get", "install", "-y", "snowflake-client"], check=False)
+        _pm_install("snowflake-client", check=False)
     if not bridges:
         return False
     for b in bridges:
@@ -198,7 +237,9 @@ def add_bridges(bridge_type: str, bridges: list[str]) -> bool:
             raise ValueError(f"Invalid bridge line: {b!r}")
         if b.lstrip().startswith(("Bridge ", "ExitNodes", "UseBridges", "ClientTransportPlugin")):
             raise ValueError(f"Invalid bridge line: {b!r}")
-    lines = [l for l in open(CONFIG).read().splitlines()
+    with open(CONFIG) as f:
+        current = f.read().splitlines()
+    lines = [l for l in current
              if not l.startswith(("UseBridges", "ClientTransportPlugin", "Bridge "))]
     lines.append("UseBridges 1")
     if bridge_type in ("obfs4", "meek_lite"):
@@ -221,7 +262,9 @@ def add_bridges(bridge_type: str, bridges: list[str]) -> bool:
 def remove_bridges() -> None:
     if not os.path.isfile(CONFIG):
         return
-    lines = [l for l in open(CONFIG).read().splitlines()
+    with open(CONFIG) as f:
+        current = f.read().splitlines()
+    lines = [l for l in current
              if not l.startswith(("UseBridges", "ClientTransportPlugin", "Bridge "))]
     with open(CONFIG, "w") as f:
         f.write("\n".join(lines) + "\n")
@@ -234,17 +277,20 @@ def _apply_domains() -> None:
     import json
     if not os.path.isfile(DOMAINS_FILE):
         return
-    domains = [l.strip() for l in open(DOMAINS_FILE) if l.strip()]
+    with open(DOMAINS_FILE) as f:
+        domains = [l.strip() for l in f if l.strip()]
     if not domains:
         _remove_from_configs()
         return
     from vwn.modules._outbound import _paths
     from vwn.modules._domains import _is_global
+    from vwn.modules._outbound import read_cfg
     for path in _paths():
         if not os.path.isfile(path):
             continue
-        with open(path) as f:
-            cfg = json.load(f)
+        cfg = read_cfg(path)
+        if cfg is None:
+            continue
         if _is_global(cfg.get("routing", {}).get("rules", []), TAG):
             return
     add_outbound(TAG, "socks", PORT)
@@ -252,16 +298,19 @@ def _apply_domains() -> None:
     for path in _paths():
         if not os.path.isfile(path):
             continue
-        with open(path) as f:
-            cfg = json.load(f)
+        cfg = read_cfg(path)
+        if cfg is None:
+            continue
         for r in cfg.setdefault("routing", {}).setdefault("rules", []):
             if (r.get("outboundTag") == TAG
                     and not r.get("inboundTag")
                     and r.get("port") != "0-65535"):
                 r["domain"] = domains_json
                 r.pop("port", None)
-        with open(path, "w") as f:
-            json.dump(cfg, f, indent=2, ensure_ascii=False)
+        from vwn.core.atomic import write_atomic
+        write_atomic(path, json.dumps(cfg, indent=2, ensure_ascii=False))
+    from vwn.core import tunnel_state
+    tunnel_state.sync()
     from vwn.cores.refresh import apply_tunnel_change
     apply_tunnel_change()
 
@@ -284,7 +333,8 @@ def add_domain(domain: str) -> bool:
     os.makedirs(os.path.dirname(DOMAINS_FILE), exist_ok=True)
     with open(DOMAINS_FILE, "a") as f:
         f.write(domain + "\n")
-    lines = sorted(set(l.strip() for l in open(DOMAINS_FILE) if l.strip()))
+    with open(DOMAINS_FILE) as f:
+        lines = sorted(set(l.strip() for l in f if l.strip()))
     with open(DOMAINS_FILE, "w") as f:
         f.write("\n".join(lines) + "\n")
     _apply_domains()
@@ -294,7 +344,8 @@ def add_domain(domain: str) -> bool:
 def remove_domain(index: int) -> None:
     if not os.path.isfile(DOMAINS_FILE):
         return
-    lines = [l.strip() for l in open(DOMAINS_FILE) if l.strip()]
+    with open(DOMAINS_FILE) as f:
+        lines = [l.strip() for l in f if l.strip()]
     if 0 <= index < len(lines):
         lines.pop(index)
         with open(DOMAINS_FILE, "w") as f:
@@ -305,53 +356,59 @@ def remove_domain(index: int) -> None:
 def list_domains() -> list[str]:
     if not os.path.isfile(DOMAINS_FILE):
         return []
-    return [l.strip() for l in open(DOMAINS_FILE) if l.strip()]
+    with open(DOMAINS_FILE) as f:
+        return [l.strip() for l in f if l.strip()]
 
 
 def reapply_routing() -> None:
     """Повторно применить outbound + routing rule для Tor (после rebuild_configs)."""
     import json as _j
     from vwn.core import config as _cfg
-    mode = _cfg.vwn_conf_get("TOR_TUNNEL_MODE") or ""
-    if not mode:
-        return
-    from vwn.modules._outbound import _paths
+    from vwn.core.atomic import write_atomic
+    from vwn.modules._outbound import _paths, add_outbound, has_outbound, is_installed
     from vwn.modules.tunnels import insert_before_catchall
-    # ponytail: если outbound нет (rebuild перезаписал конфиги) — добавляем
-    has_outbound = False
-    for path in _paths():
-        if not os.path.isfile(path):
-            continue
-        with open(path) as f:
-            cfg = _j.load(f)
-        if any(o.get("tag") == TAG for o in cfg.get("outbounds", [])):
-            has_outbound = True
-            break
-    if not has_outbound:
+    mode = _cfg.vwn_conf_get("TOR_TUNNEL_MODE") or ""
+    if not (os.path.isfile(CONFIG) or is_installed(TAG)):
+        return
+    if not has_outbound(TAG):
         add_outbound(TAG, "socks", PORT)
-    domains = list_domains() if mode == "Split" else []
+    rule = None
     if mode == "Global":
         rule = {"type": "field", "port": "0-65535", "outboundTag": TAG}
-    else:
-        domains_json = [f"domain:{d}" for d in domains]
-        rule = {"type": "field", "domain": domains_json, "outboundTag": TAG}
+    elif mode == "Split":
+        domains = list_domains()
+        if not domains:
+            domains = ["whoer.net"]
+        rule = {"type": "field", "domain": [f"domain:{d}" for d in domains],
+                "outboundTag": TAG}
+    from vwn.modules._outbound import read_cfg
     for path in _paths():
         if not os.path.isfile(path):
             continue
-        with open(path) as f:
-            cfg = _j.load(f)
+        cfg = read_cfg(path)
+        if cfg is None:
+            continue
         rules = cfg.setdefault("routing", {}).setdefault("rules", [])
-        rules = [r for r in rules
-                 if not (r.get("outboundTag") == TAG and "inboundTag" not in r)]
-        insert_before_catchall(rules, rule)
-        cfg["routing"]["rules"] = rules
-        with open(path, "w") as f:
-            _j.dump(cfg, f, indent=2, ensure_ascii=False)
+        new_rules = [r for r in rules
+                     if not (r.get("outboundTag") == TAG and "inboundTag" not in r)]
+        if rule:
+            insert_before_catchall(new_rules, rule)
+        if new_rules != rules:
+            cfg["routing"]["rules"] = new_rules
+            write_atomic(path, _j.dumps(cfg, indent=2, ensure_ascii=False))
+    from vwn.cores.refresh import after_xray_config_change
+    after_xray_config_change()
 
 
 def _write_config(country: str) -> None:
     if country and not re.fullmatch(r"[A-Z]{2}", country):
         raise ValueError(f"Invalid country code: {country!r}")
+    preserved = []
+    if os.path.isfile(CONFIG):
+        with open(CONFIG) as f:
+            preserved = [l.rstrip("\n") for l in f
+                         if l.startswith(("UseBridges", "Bridge ",
+                                          "ClientTransportPlugin"))]
     with open(CONFIG, "w") as f:
         f.write(f"SocksPort 127.0.0.1:{PORT}\n")
         f.write(f"ControlPort 127.0.0.1:{CONTROL_PORT}\n")
@@ -361,3 +418,5 @@ def _write_config(country: str) -> None:
         if country:
             f.write(f"ExitNodes {{{country}}}\n")
             f.write("StrictNodes 1\n")
+        for line in preserved:
+            f.write(line + "\n")

@@ -3,13 +3,16 @@ set -uo pipefail
 cd /e2e
 mkdir -p bin work nginx
 
-XRAY_VER=v26.10.31
+XRAY_VER="${XRAY_VER:-v26.10.31}"
 MIHOMO_VER=v1.19.33
 case "$(uname -m)" in
   x86_64) XRAY_ARCH=64; MIHOMO_ARCH=amd64-compatible ;;
   aarch64|arm64) XRAY_ARCH=arm64-v8a; MIHOMO_ARCH=arm64 ;;
   *) echo "unsupported arch $(uname -m)"; exit 1 ;;
 esac
+if [ -x bin/xray ] && ! bin/xray version 2>/dev/null | grep -qF "${XRAY_VER#v}"; then
+  rm -f bin/xray
+fi
 if [ ! -x bin/xray ]; then
   curl -fsSL "https://github.com/XTLS/Xray-core/releases/download/${XRAY_VER}/Xray-linux-${XRAY_ARCH}.zip" -o xray.zip
   unzip -q xray.zip -d bin && chmod +x bin/xray && rm -f xray.zip
@@ -25,6 +28,18 @@ cleanup() {
   sleep 1
 }
 cleanup
+
+# SOCKS outbound VWN format (flat settings) — Xray 26.10.31 и 26.12.22
+cat > work/socks-outbound.json <<EOF
+{"log": {"loglevel": "warning"},
+ "inbounds": [{"listen": "127.0.0.1", "port": 10809, "protocol": "socks",
+               "settings": {"auth": "noauth"}}],
+ "outbounds": [{"tag": "probe", "protocol": "socks",
+                "settings": {"address": "127.0.0.1", "port": 40001}}]}
+EOF
+bin/xray -test -config work/socks-outbound.json >/dev/null || {
+  echo "SOCKS outbound config rejected by xray ${XRAY_VER}"; exit 1;
+}
 
 X25519_OUT="$(bin/xray x25519)"
 PRIV="$(awk -F': *' 'tolower($1) ~ /private/ {print $2; exit}' <<< "$X25519_OUT")"
@@ -252,7 +267,7 @@ make_client() {
   "inbounds": [{"listen": "127.0.0.1", "port": 10808, "protocol": "socks", "settings": {"udp": true}}],
   "outbounds": [{
     "protocol": "vless",
-    "settings": {"vnext": [{"address": "127.0.0.1", "port": 443, "users": [{"id": "${UUID}", "encryption": "${ENC_VALUE}"}]}]},
+    "settings": {"address": "127.0.0.1", "port": 443, "id": "${UUID}", "encryption": "${ENC_VALUE}"},
     "streamSettings": {
       "network": "${NET}",
       "security": "tls",
@@ -271,7 +286,7 @@ make_reality_client() {
   "inbounds": [{"listen": "127.0.0.1", "port": 10808, "protocol": "socks", "settings": {"udp": true}}],
   "outbounds": [{
     "protocol": "vless",
-    "settings": {"vnext": [{"address": "127.0.0.1", "port": 443, "users": [{"id": "${UUID}", "flow": "xtls-rprx-vision", "encryption": "none"}]}]},
+    "settings": {"address": "127.0.0.1", "port": 443, "id": "${UUID}", "flow": "xtls-rprx-vision", "encryption": "none"},
     "streamSettings": {"network": "tcp", "security": "reality",
       "realitySettings": {"serverName": "test.local", "fingerprint": "chrome", "publicKey": "${PUB}", "shortId": "${SHORT}", "spiderX": "/"}}
   }]

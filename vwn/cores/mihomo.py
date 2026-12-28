@@ -342,6 +342,40 @@ def _params_from_conf(users: list[dict]) -> ProvisionParams:
     short_id = config.vwn_conf_get("SHORT_ID")
     if not all([domain, stub, uuid_, grpc_service, xhttp_path, short_id]):
         raise RuntimeError("Конфиг неполный — сначала выполните vwn install")
+    from vwn.core.color import _err
+    from vwn.core.validate import (validate_domain, validate_grpc_service,
+                                   validate_port, validate_url)
+    from vwn.modules import xray as _xray
+    # Легаси-значения из старого vwn.conf/бэкапа: не падать, а чинить безопасно.
+    try:
+        domain = validate_domain(domain)
+    except ValueError:
+        _err.print(f"mihomo: DOMAIN={domain!r} некорректен — используется example.com")
+        domain = "example.com"
+    try:
+        stub = validate_url(stub)
+    except ValueError:
+        _err.print(f"mihomo: STUB_URL={stub!r} некорректен — используется https://example.com")
+        stub = "https://example.com/"
+    try:
+        grpc_service = validate_grpc_service(grpc_service)
+    except ValueError:
+        _err.print(f"mihomo: GRPC_SERVICE={grpc_service!r} некорректен — используется grpc")
+        grpc_service = "grpc"
+    xhttp_path = _xray._conf_path(xhttp_path or "", "/xhttp", "XHTTP_PATH") or "/xhttp"
+    reality_xhttp = _xray._conf_path(
+        config.vwn_conf_get("REALITY_XHTTP_PATH") or "", xhttp_path,
+        "REALITY_XHTTP_PATH") or xhttp_path
+    ws_path = _xray._conf_path(ws_path or "", "", "WS_PATH") or "/ws"
+    try:
+        reality_port = validate_port(
+            config.vwn_conf_get("REALITY_PORT") or config.REALITY_PUBLIC_PORT, 1, 65535)
+    except ValueError:
+        _err.print("mihomo: REALITY_PORT некорректен — используется 443")
+        reality_port = config.REALITY_PUBLIC_PORT
+    if reality_port in (8443, 50001, 50002, 50003, 40002):
+        _err.print(f"mihomo: REALITY_PORT={reality_port} занят — используется 443")
+        reality_port = config.REALITY_PUBLIC_PORT
     private_key = keystore.reality_private_key()
     if not private_key:
         raise RuntimeError("Reality private key не найден (vwn.conf/xray-reality.json)")
@@ -351,7 +385,7 @@ def _params_from_conf(users: list[dict]) -> ProvisionParams:
         uuid=uuid_,
         grpc_service=grpc_service,
         xhttp_path=xhttp_path,
-        reality_xhttp_path=config.vwn_conf_get("REALITY_XHTTP_PATH") or "",
+        reality_xhttp_path=reality_xhttp,
         ws_path=ws_path or "/ws",
         short_id=short_id,
         private_key=private_key,
@@ -359,7 +393,7 @@ def _params_from_conf(users: list[dict]) -> ProvisionParams:
         xhttp_mode=config.vwn_conf_get("XHTTP_MODE") or "auto",
         xhttp_cdn_mode=config.vwn_conf_get("XHTTP_CDN_MODE") or "auto",
         reality_mode=config.vwn_conf_get("REALITY_MODE") or "tcp",
-        reality_port=int(config.vwn_conf_get("REALITY_PORT") or config.REALITY_PUBLIC_PORT),
+        reality_port=reality_port,
         fallback_port=config.NGINX_LOOPBACK_PORT,
         reality_decryption="none",
         decryption=keystore.vless_decryption(),
@@ -373,14 +407,46 @@ def _disabled_protocols() -> set[str]:
 
 
 def _render_nginx(params: ProvisionParams) -> None:
+    from vwn.core.color import _err
+    from vwn.core.validate import (validate_domain, validate_grpc_service,
+                                   validate_url)
     from vwn.modules import xray
+
+    domain = params.domain
+    try:
+        domain = validate_domain(domain)
+    except ValueError:
+        _err.print(f"mihomo: DOMAIN={domain!r} некорректен — используется example.com")
+        domain = "example.com"
+    stub = params.stub
+    try:
+        stub = validate_url(stub)
+    except ValueError:
+        _err.print(f"mihomo: STUB_URL={stub!r} некорректен — используется https://example.com")
+        stub = "https://example.com/"
+    grpc_service = params.grpc_service
+    try:
+        grpc_service = validate_grpc_service(grpc_service)
+    except ValueError:
+        _err.print(f"mihomo: GRPC_SERVICE={grpc_service!r} некорректен — используется grpc")
+        grpc_service = "grpc"
+    try:
+        xhttp_path = xray._norm_path(params.xhttp_path) if params.xhttp_path else "/xhttp"
+    except ValueError:
+        _err.print(f"mihomo: XHTTP_PATH={params.xhttp_path!r} некорректен — /xhttp")
+        xhttp_path = "/xhttp"
+    try:
+        ws_path = xray._norm_path(params.ws_path) if params.ws_path else ""
+    except ValueError:
+        _err.print(f"mihomo: WS_PATH={params.ws_path!r} некорректен — /ws")
+        ws_path = "/ws"
 
     tpl = os.path.join(os.path.dirname(__file__), "..", "data", "nginx_loopback.conf")
     disabled = _disabled_protocols()
     public = "reality" in disabled
     bind = "0.0.0.0" if public else "127.0.0.1"
     port = 443 if public else config.NGINX_LOOPBACK_PORT
-    if "ws" in disabled or not params.ws_path:
+    if "ws" in disabled or not ws_path:
         ws_map = ""
         ws_location = ""
     else:
@@ -389,7 +455,7 @@ def _render_nginx(params: ProvisionParams) -> None:
                   "    '' close;\n"
                   "}")
         ws_location = (
-            "location ^~ " + params.ws_path + " {\n"
+            "location ^~ " + ws_path + " {\n"
         '    if ($http_upgrade !~* "websocket") { return 404; }\n'
         "    client_max_body_size 0;\n"
         "    proxy_http_version 1.1;\n"
@@ -411,25 +477,25 @@ def _render_nginx(params: ProvisionParams) -> None:
         system._write_nginx_main_conf()
     except OSError:
         pass
-    proxy_host = urllib.parse.urlparse(params.stub).netloc or params.domain
+    proxy_host = urllib.parse.urlparse(stub).netloc or domain
     xray.write_nginx_loopback_config(
         tpl, config.NGINX_LOOPBACK_CONF,
         NGINX_BIND=bind,
         NGINX_LOOPBACK_PORT=port,
-        DOMAIN=params.domain,
-        STUB=params.stub,
+        DOMAIN=domain,
+        STUB=stub,
         PROXY_HOST=proxy_host,
-        GRPC_SERVICE=params.grpc_service,
-        XHTTP_PATH=params.xhttp_path,
-        WS_PATH=params.ws_path,
+        GRPC_SERVICE=grpc_service,
+        XHTTP_PATH=xhttp_path,
+        WS_PATH=ws_path,
         XRAY_WS_PORT=config.XRAY_WS_PORT,
         WS_MAP=ws_map,
         WS_LOCATION=ws_location,
         GRPC_LOCATION=("" if "grpc" in disabled else
-                       xray.nginx_grpc_location(params.grpc_service,
+                       xray.nginx_grpc_location(grpc_service,
                                                 config.XRAY_GRPC_PORT)),
         XHTTP_LOCATION=("" if "xhttp" in disabled else
-                        xray.nginx_xhttp_location(params.xhttp_path,
+                        xray.nginx_xhttp_location(xhttp_path,
                                                   config.XRAY_XHTTP_PORT)),
         XRAY_GRPC_PORT=config.XRAY_GRPC_PORT,
         XRAY_XHTTP_PORT=config.XRAY_XHTTP_PORT,
@@ -444,7 +510,7 @@ class MihomoBackend:
     services = config.MIHOMO_SERVICES
     capabilities = frozenset({
         "reality-tcp", "reality-xhttp", "xhttp", "grpc", "ws",
-        "vless-enc", "mptcp-out",
+        "vless-enc",
     })
 
     def available(self) -> bool:
@@ -460,8 +526,8 @@ class MihomoBackend:
         try:
             from vwn.core import system
             system._install_geo_databases()
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"warn: не удалось установить geo-базы: {exc}")
         _ensure_dirs()
 
     def validate(self, config_path: str) -> None:
@@ -477,6 +543,17 @@ class MihomoBackend:
             )
 
     def provision(self, params: ProvisionParams) -> list[str]:
+        from vwn.core.validate import (validate_domain, validate_grpc_service,
+                                       validate_url)
+        from vwn.modules import xray as _xray
+        validate_domain(params.domain)
+        validate_url(params.stub)
+        validate_grpc_service(params.grpc_service)
+        _xray._norm_path(params.xhttp_path)
+        if params.reality_xhttp_path:
+            _xray._norm_path(params.reality_xhttp_path)
+        if params.ws_path:
+            _xray._norm_path(params.ws_path)
         key = keystore.reality_private_key()
         if not key:
             keystore.set("REALITY_PRIVKEY", params.private_key)
@@ -488,22 +565,27 @@ class MihomoBackend:
         if not users:
             users = [{"uuid": params.uuid, "label": "default"}]
         paths = _render_all(params, users)
-        for path in paths.values():
-            self.validate(path)
+        self._validate_one(paths)
         _render_nginx(params)
         return self.write_units(include_ws=True)
 
-    def refresh(self) -> None:
+    def _validate_one(self, paths: dict[str, str]) -> None:
+        """Проверить один YAML: конфиги различаются только listener'ами."""
+        if not paths:
+            return
+        path = paths.get("reality") or next(iter(paths.values()))
+        self.validate(path)
+
+    def refresh(self, restart: bool = True) -> None:
         """Перегенерировать YAML из vwn.conf + Xray-состояния туннелей."""
         users = users_mod.list_users()
         params = _params_from_conf(users)
         paths = _render_all(params, users)
-        for path in paths.values():
-            self.validate(path)
+        self._validate_one(paths)
         _render_nginx(params)
-        for svc in self.services:
-            if shell.service_active(svc):
-                shell.run(["systemctl", "restart", svc], check=False)
+        if not restart:
+            return
+        self.restart_services()
 
     def rebuild(self, refresh_ip: bool = False) -> None:
         keystore.repair_reality_pubkey()
@@ -540,10 +622,8 @@ class MihomoBackend:
                           ignore_errors=True)
         return written
 
-    def apply_users(self, users: list[dict]) -> None:
-        if not users:
-            return
-        self.refresh()
+    def apply_users(self, users: list[dict], restart: bool = True) -> None:
+        self.refresh(restart=restart)
 
     def disable_protocol(self, proto: str) -> None:
         from vwn.modules.xray import _add_disabled
@@ -565,14 +645,17 @@ class MihomoBackend:
             raise ValueError(f"Неизвестный протокол: {proto}")
         _del_disabled(proto)
         self.rebuild(refresh_ip=False)
+        shell.nginx_reload()
+        shell.run(["systemctl", "daemon-reload"], check=False)
         shell.run(["systemctl", "enable", svc], check=False)
         shell.run(["systemctl", "start", svc], check=False)
-        shell.run(["systemctl", "reload", "nginx"], check=False)
+        if not shell.service_active(svc):
+            raise RuntimeError(f"mihomo: сервис {svc} не запустился после включения {proto}")
 
     def restart_services(self) -> None:
-        for svc in self.services:
-            if shell.service_active(svc):
-                shell.run(["systemctl", "restart", svc], check=False)
+        services = [svc for svc in self.services if shell.service_active(svc)]
+        if services:
+            shell.run(["systemctl", "restart", *services], check=False)
 
     def generate_reality_keypair(self) -> tuple[str, str]:
         if not os.path.isfile(self.bin):

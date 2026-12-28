@@ -8,14 +8,23 @@ import time
 from vwn.core import config, shell
 
 _PRIVACY_FLAG = "PRIVACY_MODE"
-_XRAY_LOGS = ["/var/log/xray/access.log", "/var/log/xray/error.log",
-              "/var/log/xray/reality-error.log"]
+_XRAY_LOG_DIR = "/var/log/xray"
+_XRAY_LOGS = [os.path.join(_XRAY_LOG_DIR, f) for f in
+              ("access.log", "error.log", "reality-error.log")]
 _NGINX_LOG = "/var/log/nginx/access.log"
-_TMPFS_MOUNT = "/etc/systemd/system/var-log-xray.mount"
+_NGINX_MAIN_LOG_LINE = "access_log /var/log/nginx/access.log main_safe;"
+
+
+def _tmpfs_mount() -> str:
+    return os.path.join(config.SYSTEMD_DIR, "var-log-xray.mount")
+
+
+def _dropin(svc: str) -> str:
+    return os.path.join(config.SYSTEMD_DIR, f"{svc}.service.d", "no-journal.conf")
 
 
 def _xray_configs() -> list[str]:
-    d = "/usr/local/etc/xray"
+    d = config.XRAY_DIR
     return [os.path.join(d, f) for f in config.XRAY_CONFIG_FILES
             if os.path.isfile(os.path.join(d, f))]
 
@@ -25,14 +34,14 @@ def _mihomo_set_log(level: str) -> None:
     from vwn.cores import registry
     try:
         if registry.get_core().name == "mihomo":
-            registry.get_core("mihomo").refresh()
-    except Exception:
-        pass
+            registry.get_core("mihomo").refresh(restart=False)
+    except Exception as exc:
+        logging.debug("mihomo refresh during privacy log change failed: %s", exc)
 
 
 def _services() -> tuple[str, ...]:
     from vwn.cores import registry
-    return registry.get_core().services
+    return registry.active_services(registry.get_core())
 
 
 def _set_xray_log_level(cfg: str, access: str, level: str) -> None:
@@ -67,25 +76,62 @@ def _xray_restore_log() -> None:
             json.dump(cfg, f, indent=2, ensure_ascii=False)
 
 
-def _nginx_set_access_log(state: str) -> None:
-    p = "/etc/nginx/nginx.conf"
-    if not os.path.isfile(p):
-        return
-    with open(p) as f:
+def _rewrite_nginx_conf(path: str, state: str) -> bool:
+    if not os.path.isfile(path):
+        return False
+    with open(path) as f:
         t = f.read()
     if state == "off":
-        t = re.sub(r'access_log\s+\S+', 'access_log off', t)
+        new = re.sub(r'(?m)^([ \t]*)access_log\s+(?!off\b)[^;\n]*;',
+                     r'\1access_log off;', t)
+    elif path == config.NGINX_LOOPBACK_CONF:
+        # В server-блоке off заменяем только строку перед error_log:
+        # в location'ах access_log off; должен остаться.
+        new = re.sub(
+            r'(?m)^([ \t]*)access_log[ \t]+off[ \t]*;[ \t]*\n'
+            r'([ \t]*error_log[ \t]+/var/log/nginx/error\.log)',
+            rf'\1{_NGINX_MAIN_LOG_LINE}\n\2', t)
     else:
-        t = re.sub(r'access_log\s+off', f'access_log {_NGINX_LOG}', t)
-    with open(p, "w") as f:
-        f.write(t)
-    if shell.run(["nginx", "-t"], check=False).returncode == 0:
+        new = re.sub(r'(?m)^([ \t]*)access_log\s+off\s*;',
+                     rf'\1access_log {_NGINX_LOG};', t)
+    if new == t:
+        return False
+    with open(path, "w") as f:
+        f.write(new)
+    return True
+
+
+def _nginx_set_access_log(state: str) -> None:
+    changed = False
+    for p in (config.NGINX_LOOPBACK_CONF, config.NGINX_MAIN_CONF):
+        if _rewrite_nginx_conf(p, state):
+            changed = True
+    if changed and shell.run(["nginx", "-t"], check=False).returncode == 0:
         shell.run(["systemctl", "reload", "nginx"], check=False)
 
 
+def _nginx_access_log_off() -> bool:
+    p = config.NGINX_LOOPBACK_CONF
+    if os.path.isfile(p):
+        with open(p) as f:
+            t = f.read()
+        if re.search(r'(?m)^[ \t]*access_log\s+(?!off\b)', t):
+            return False
+        if re.search(r'(?m)^[ \t]*access_log\s+off\s*;', t):
+            return True
+    p = config.NGINX_MAIN_CONF
+    if os.path.isfile(p):
+        with open(p) as f:
+            t = f.read()
+        dirs = re.findall(r'(?m)^[ \t]*access_log\s+([^;\n]*);', t)
+        if dirs:
+            return all(v.strip().startswith("off") for v in dirs)
+    return False
+
+
 def _systemd_output(svc: str, action: str) -> None:
-    d = f"/etc/systemd/system/{svc}.service.d"
-    f = f"{d}/no-journal.conf"
+    d = os.path.join(config.SYSTEMD_DIR, f"{svc}.service.d")
+    f = _dropin(svc)
     if action == "disable":
         os.makedirs(d, exist_ok=True)
         with open(f, "w") as fp:
@@ -97,8 +143,17 @@ def _systemd_output(svc: str, action: str) -> None:
             os.rmdir(d)
 
 
+def _chown_xray_logs() -> None:
+    import pwd
+    try:
+        pwd.getpwnam("xray")
+    except KeyError:
+        return
+    shell.run(["chown", "-R", "xray:xray", _XRAY_LOG_DIR], check=False)
+
+
 def _enable_tmpfs() -> None:
-    os.makedirs("/var/log/xray", exist_ok=True)
+    os.makedirs(_XRAY_LOG_DIR, exist_ok=True)
     unit = (
         "[Unit]\nDescription=tmpfs for xray logs (privacy mode)\n"
         "Before=xray-reality.service\n\n"
@@ -106,25 +161,24 @@ def _enable_tmpfs() -> None:
         "Options=defaults,noatime,size=32m,mode=750\n\n"
         "[Install]\nWantedBy=multi-user.target\n"
     )
-    with open(_TMPFS_MOUNT, "w") as f:
+    with open(_tmpfs_mount(), "w") as f:
         f.write(unit)
     shell.run(["systemctl", "daemon-reload"], check=False)
     shell.run(["systemctl", "enable", "--now", "var-log-xray.mount"], check=False)
     for f in _XRAY_LOGS:
         shell.run(["touch", f], check=False)
-    shell.run(["chown", "-R", "xray:xray", "/var/log/xray"], check=False)
+    _chown_xray_logs()
 
 
 def _disable_tmpfs() -> None:
     shell.run(["systemctl", "disable", "--now", "var-log-xray.mount"], check=False)
-    for f in [_TMPFS_MOUNT]:
-        if os.path.isfile(f):
-            os.remove(f)
+    if os.path.isfile(_tmpfs_mount()):
+        os.remove(_tmpfs_mount())
     shell.run(["systemctl", "daemon-reload"], check=False)
-    os.makedirs("/var/log/xray", exist_ok=True)
+    os.makedirs(_XRAY_LOG_DIR, exist_ok=True)
     for f in _XRAY_LOGS:
         shell.run(["touch", f], check=False)
-    shell.run(["chown", "-R", "xray:xray", "/var/log/xray"], check=False)
+    _chown_xray_logs()
 
 
 def _shred_logs() -> None:
@@ -132,42 +186,55 @@ def _shred_logs() -> None:
         if os.path.isfile(f):
             shell.run(["shred", "-u", f], check=False)
             shell.run(["touch", f], check=False)
+    # touch от root создаёт root-owned файлы: User=xray не сможет их открыть
+    _chown_xray_logs()
     shell.run(["journalctl", "--rotate"], check=False)
     shell.run(["journalctl", "--vacuum-time=1s"], check=False)
 
 
-def _real_score() -> int:
-    score = 0
-    for cfg in _xray_configs():
-        import json
+def _core_log_off() -> bool:
+    if config.core_name() == "mihomo":
+        return config.vwn_conf_get("MIHOMO_LOG_LEVEL") == "silent"
+    cfgs = _xray_configs()
+    if not cfgs:
+        return False
+    import json
+    for cfg in cfgs:
         try:
             with open(cfg) as f:
                 c = json.load(f)
-            if c.get("log", {}).get("loglevel") == "none":
-                score += 1
-        except Exception:
-            pass
-    if os.path.isfile("/etc/nginx/nginx.conf"):
-        with open("/etc/nginx/nginx.conf") as f:
-            if re.search(r"access_log\s+off", f.read()):
-                score += 1
-    if os.path.isfile("/etc/systemd/system/xray-reality.service.d/no-journal.conf"):
+        except (OSError, ValueError):
+            return False
+        if c.get("log", {}).get("loglevel") != "none":
+            return False
+    return True
+
+
+def _real_score() -> int:
+    score = 1 if _core_log_off() else 0
+    if _nginx_access_log_off():
+        score += 1
+    services = _services()
+    if services and all(os.path.isfile(_dropin(svc)) for svc in services):
         score += 1
     if shell.service_active("var-log-xray.mount"):
         score += 1
     return score
 
 
+def flag_enabled() -> bool:
+    """Лёгкая проверка без подсчёта score (для webjail_status)."""
+    return config.vwn_conf_get(_PRIVACY_FLAG) == "1"
+
+
 def status() -> dict:
-    flag = config.vwn_conf_get(_PRIVACY_FLAG) == "1"
-    real = _real_score() >= 3
-    if flag != real:
-        config.vwn_conf_set(_PRIVACY_FLAG, "1" if real else "0")
-    return {"enabled": real, "score": _real_score()}
+    score = _real_score()
+    return {"enabled": score >= 3, "score": score}
 
 
 def enable() -> None:
-    if status()["enabled"]:
+    if status()["score"] >= 4:
+        config.vwn_conf_set(_PRIVACY_FLAG, "1")
         return
     _xray_disable_log()
     _mihomo_set_log("silent")
@@ -177,29 +244,32 @@ def enable() -> None:
         webjail_disable()
     except Exception as exc:
         logging.debug("webjail_disable during privacy enable failed: %s", exc)
-    for svc in _services():
+    services = _services()
+    for svc in services:
         _systemd_output(svc, "disable")
     shell.run(["systemctl", "daemon-reload"], check=False)
-    for svc in _services():
+    for svc in services:
         shell.run(["systemctl", "restart", svc], check=False)
     _enable_tmpfs()
     _shred_logs()
-    config.vwn_conf_set(_PRIVACY_FLAG, "1")
+    config.vwn_conf_set(_PRIVACY_FLAG, "1" if _real_score() >= 3 else "0")
 
 
 def disable() -> None:
-    if not status()["enabled"]:
+    if status()["score"] == 0:
+        config.vwn_conf_set(_PRIVACY_FLAG, "0")
         return
     _xray_restore_log()
     _mihomo_set_log("warning")
     _nginx_set_access_log("on")
-    for svc in _services():
+    services = _services()
+    for svc in services:
         _systemd_output(svc, "restore")
     shell.run(["systemctl", "daemon-reload"], check=False)
-    for svc in _services():
+    for svc in services:
         shell.run(["systemctl", "stop", svc], check=False)
     _disable_tmpfs()
-    for svc in _services():
+    for svc in services:
         shell.run(["systemctl", "start", svc], check=False)
     config.vwn_conf_set(_PRIVACY_FLAG, "0")
 

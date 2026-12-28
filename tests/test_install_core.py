@@ -116,3 +116,55 @@ def test_update_nginx_skips_restart_on_bad_config(monkeypatch):
     r = CliRunner().invoke(vcli.cli, ["update-nginx"])
     assert r.exit_code != 0
     assert ["systemctl", "restart", "nginx"] not in runs
+
+
+def test_xray_service_units_core_aware(tmp_path, monkeypatch):
+    from vwn.core import system
+
+    sd = tmp_path / "systemd"
+    sd.mkdir()
+    for svc in ("xray-reality", "xray-grpc"):
+        (sd / f"{svc}.service").write_text("", encoding="utf-8")
+    monkeypatch.setattr(config, "SYSTEMD_DIR", str(sd))
+    monkeypatch.setattr(config, "core_name", lambda: "mihomo")
+    assert system._xray_service_units() == []
+
+    monkeypatch.setattr(config, "core_name", lambda: "xray")
+    config.vwn_conf_set("DISABLED_PROTOCOLS", "grpc")
+    assert system._xray_service_units() == ["xray-reality"]
+
+
+def test_update_xray_command_does_not_restart_separately(monkeypatch):
+    import subprocess
+    from vwn import cli as vcli
+    from vwn.core import system
+
+    calls = []
+    monkeypatch.setattr(system, "install_xray",
+                        lambda *a, **k: calls.append("install"))
+    monkeypatch.setattr(subprocess, "run",
+                        lambda *a, **k: calls.append(("run", a)))
+    r = CliRunner().invoke(vcli.cli, ["update-xray"])
+    assert r.exit_code == 0, r.output
+    assert calls == ["install"]
+
+
+def test_provision_command_applies_changes(monkeypatch):
+    from vwn import install as install_mod
+    from vwn import cli as vcli
+    from vwn.core import shell
+    from vwn.modules import sub
+    from vwn.cores import refresh
+
+    events = []
+    monkeypatch.setattr(install_mod, "_provision_core",
+                        lambda opts: events.append("provision"))
+    monkeypatch.setattr(sub, "rebuild_all_sub_files",
+                        lambda *a, **k: events.append("subs"))
+    monkeypatch.setattr(shell, "nginx_reload", lambda: events.append("nginx"))
+    monkeypatch.setattr(refresh, "restart_active_services",
+                        lambda: events.append("restart"))
+
+    r = CliRunner().invoke(vcli.cli, ["provision", "--domain", "vpn.test"])
+    assert r.exit_code == 0, r.output
+    assert events == ["provision", "subs", "nginx", "restart"]

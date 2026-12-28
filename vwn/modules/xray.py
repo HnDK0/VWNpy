@@ -15,14 +15,21 @@ mail/bt/private, policy). Каждый протокол — отдельный �
 """
 
 import json
+import logging
 import os
+import re
 import secrets
 import shutil
+import subprocess
 import urllib.parse
 import uuid
 
 from vwn.core import config, render, shell, system
-from vwn.core.validate import validate_domain, validate_grpc_service, validate_url
+from vwn.core.atomic import write_atomic
+from vwn.core.validate import (validate_domain, validate_grpc_service,
+                               validate_port, validate_url)
+
+_logger = logging.getLogger(__name__)
 
 _SNIFFING = {
     "enabled": True,
@@ -35,16 +42,19 @@ def _bbr_available() -> bool:
     """BBR реально доступен в ядре (иначе Xray падает на TCP_CONGESTION)."""
     p = "/proc/sys/net/ipv4/tcp_available_congestion_control"
     try:
-        if "bbr" not in open(p).read().split():
-            shell.run(["modprobe", "tcp_bbr"], check=False)
-        return "bbr" in open(p).read().split()
+        with open(p, encoding="utf-8") as fh:
+            if "bbr" not in fh.read().split():
+                shell.run(["modprobe", "tcp_bbr"], check=False)
+        with open(p, encoding="utf-8") as fh:
+            return "bbr" in fh.read().split()
     except OSError:
         return False
 
 
 def _tfo_server_ok() -> bool:
     try:
-        return int(open("/proc/sys/net/ipv4/tcp_fastopen").read().strip()) & 2 != 0
+        with open("/proc/sys/net/ipv4/tcp_fastopen", encoding="utf-8") as fh:
+            return int(fh.read().strip()) & 2 != 0
     except (OSError, ValueError):
         return False
 
@@ -65,13 +75,38 @@ def _sockopt(public: bool = True) -> dict:
     return opt
 
 
+_PATH_RE = re.compile(r"^/[A-Za-z0-9._/-]+$")
+
+
 def _norm_path(path: str) -> str:
-    """Путь XHTTP для nginx-bound inbound'а: с ведущим "/", без хвостового.
+    """Путь XHTTP/WS/Reality: ведущий "/", без хвостового, безопасные символы.
 
     Хвостовой "/" в prefix-location с grpc_pass даёт 301 на запрос без слеша
-    и выдаёт существование пути сканеру.
+    и выдаёт существование пути сканеру. Символы ; { } пробелы, переводы строк
+    и ".." запрещены (инъекция в nginx/JSON).
     """
-    return "/" + (path or "").strip("/")
+    p = (path or "").strip()
+    if p and not p.startswith("/"):
+        p = "/" + p
+    p = p.rstrip("/")
+    if not p:
+        return "/"
+    if not _PATH_RE.fullmatch(p) or ".." in p.split("/"):
+        raise ValueError(f"Некорректный путь: {path!r}")
+    return p
+
+
+def _conf_path(raw: str, default: str, what: str) -> str:
+    """Публичный путь из старого vwn.conf: при мусоре — warning и default."""
+    try:
+        p = _norm_path(raw)
+    except ValueError:
+        p = "/"
+    if p == "/" or not p:
+        if raw:
+            _logger.warning("%s=%r некорректен — используется %r", what, raw, default)
+        return default
+    return p
 
 
 def all_config_paths() -> list[str]:
@@ -305,13 +340,7 @@ def xhttp_config(uuid: str, port: int, xhttp_path: str, domain: str,
 
 
 def _write_json(path: str, data: dict) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=2, ensure_ascii=False)
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+    write_atomic(path, json.dumps(data, indent=2, ensure_ascii=False))
 
 
 def write_reality_config(path: str, *a, **kw) -> None:
@@ -361,8 +390,11 @@ def write_ws_config(path: str, *a, **kw) -> None:
 def _read_json(path: str) -> dict | None:
     if not os.path.isfile(path):
         return None
-    with open(path) as f:
-        return json.load(f)
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
 
 
 def read_reality_info(path: str | None = None) -> dict | None:
@@ -393,17 +425,56 @@ def read_reality_info(path: str | None = None) -> dict | None:
 
 
 def update_reality_port(port: int) -> None:
+    """Сменить порт Reality с проверкой занятости и откатом при провале."""
+    port = validate_port(port, 1, 65535)
+    reserved = {config.NGINX_LOOPBACK_PORT, config.XRAY_GRPC_PORT,
+                config.XRAY_XHTTP_PORT, config.XRAY_WS_PORT}
+    if port in reserved:
+        raise ValueError(f"Port {port} занят внутренним сервисом")
     path = os.path.join(config.XRAY_DIR, "xray-reality.json")
     cfg = _read_json(path)
     if cfg is None:
         raise RuntimeError("Reality не установлен")
-    old = cfg["inbounds"][0]["port"]
+    old_port = cfg["inbounds"][0]["port"]
+    if port == old_port:
+        return
+    if shell.port_listening(port, timeout=0.25):
+        raise RuntimeError(f"Port {port} already in use")
+
+    old_conf_port = config.vwn_conf_get("REALITY_PORT")
     cfg["inbounds"][0]["port"] = port
     _write_json(path, cfg)
-    shell.run(["ufw", "delete", "allow", f"{old}/tcp"], check=False)
-    shell.run(["ufw", "allow", f"{port}/tcp"], check=False)
     config.vwn_conf_set("REALITY_PORT", str(port))
-    shell.run(["systemctl", "restart", "xray-reality"], check=False)
+    shell.run(["ufw", "allow", f"{port}/tcp"], check=False)
+
+    def _rollback() -> None:
+        cfg["inbounds"][0]["port"] = old_port
+        _write_json(path, cfg)
+        if old_conf_port is None:
+            config.vwn_conf_del("REALITY_PORT")
+        else:
+            config.vwn_conf_set("REALITY_PORT", old_conf_port)
+        shell.run(["ufw", "delete", "allow", f"{port}/tcp"], check=False)
+        shell.run(["systemctl", "restart", "xray-reality"], check=False)
+
+    if os.path.isfile(config.XRAY_BIN):
+        r = shell.run([config.XRAY_BIN, "-test", "-config", path],
+                      capture=True, check=False, timeout=15)
+        if r is not None and r.returncode != 0:
+            _rollback()
+            raise RuntimeError(
+                "Xray config invalid: xray-reality.json\n%s"
+                % ((r.stdout or r.stderr or "").strip()[-500:])
+            )
+    started = shell.run(["systemctl", "restart", "xray-reality"], check=False)
+    if started is not None and started.returncode != 0:
+        _rollback()
+        raise RuntimeError(f"xray-reality не запустился на порту {port}")
+    if not shell.service_active("xray-reality"):
+        _rollback()
+        raise RuntimeError(f"xray-reality не запустился на порту {port}")
+
+    shell.run(["ufw", "delete", "allow", f"{old_port}/tcp"], check=False)
     from vwn.modules.sub import rebuild_all_sub_files
     rebuild_all_sub_files()
 
@@ -463,9 +534,17 @@ def set_reality_mode(mode: str, xhttp_path: str | None = None,
     ss = ib["streamSettings"]
     p = xm = ""
     if mode == "xhttp":
-        p = xhttp_path or config.vwn_conf_get("REALITY_XHTTP_PATH")
-        if not p or p == "/r":
-            p = system.generate_random_path()
+        raw_p = xhttp_path or config.vwn_conf_get("REALITY_XHTTP_PATH") or ""
+        try:
+            p = _norm_path(raw_p)
+        except ValueError:
+            if xhttp_path:
+                raise
+            _logger.warning("REALITY_XHTTP_PATH=%r некорректен — сгенерирован новый",
+                            raw_p)
+            p = "/"
+        if not p or p == "/" or p == "/r":
+            p = _norm_path(system.generate_random_path())
         xm = xhttp_mode or config.vwn_conf_get("REALITY_XHTTP_MODE") or "auto"
         ss["network"] = "xhttp"
         ss["xhttpSettings"] = _xhttp_server_settings(p)
@@ -579,18 +658,19 @@ def migrate_ws_to_grpc() -> bool:
         from vwn.modules import security
         if security.cpu_guard_status():
             security.cpu_guard_enable()
-    except Exception:
-        pass
+    except (ImportError, OSError) as exc:
+        _logger.warning("CPU Guard не применён при миграции WS→gRPC: %s", exc)
 
     config.vwn_conf_del("WS_PATH")
     return True
 
 
 def _restart_nginx_checked() -> None:
-    r = shell.run(["nginx", "-t"], capture=True, check=False, timeout=15)
-    if r is not None and r.returncode != 0:
-        raise RuntimeError("nginx config invalid: %s"
-                           % ((r.stdout or r.stderr or "").strip()[-500:]))
+    try:
+        shell.run(["nginx", "-t"], capture=True, check=True, timeout=15)
+    except subprocess.CalledProcessError as exc:
+        detail = ((exc.stderr or exc.stdout or "") or "").strip()[-500:]
+        raise RuntimeError(f"nginx config invalid: {detail}") from exc
     shell.run(["systemctl", "enable", "nginx"], check=False)
     shell.run(["systemctl", "restart", "nginx"], check=False)
 
@@ -644,6 +724,64 @@ def disable_reality() -> None:
     rebuild_all_sub_files()
 
 
+def _sync_disabled_reality(disabled_path: str) -> None:
+    """Обновить отложенный конфиг Reality (clients/routing/log/decryption).
+
+    Пока Reality выключен, apply_users и reapply_* обновляют только активные
+    JSON; без синхронизации enable_reality вернул бы устаревшие UUID/правила.
+    """
+    cfg = _read_json(disabled_path)
+    if not isinstance(cfg, dict):
+        return
+    try:
+        from vwn.modules import users as _users
+        users_list = _users.list_users()
+        users_file_exists = os.path.isfile(_users.USERS_FILE)
+    except OSError:
+        users_list, users_file_exists = [], False
+    if users_list or users_file_exists:
+        reality_mode = config.vwn_conf_get("REALITY_MODE") or "tcp"
+        if reality_mode == "xhttp":
+            clients = [{"id": u["uuid"], "email": u["label"]} for u in users_list]
+        else:
+            clients = [{"id": u["uuid"], "flow": "xtls-rprx-vision",
+                        "email": u["label"]} for u in users_list]
+        ib = cfg.setdefault("inbounds", [{}])[0]
+        ib.setdefault("settings", {})["clients"] = clients
+    src = None
+    for name in config.XRAY_CONFIG_FILES:
+        if name == "xray-reality.json":
+            continue
+        for cand in (name, name + ".disabled"):
+            src = _read_json(os.path.join(config.XRAY_DIR, cand))
+            if isinstance(src, dict):
+                break
+            src = None
+        if src is not None:
+            break
+    if src is not None:
+        for key in ("outbounds", "routing", "log", "dns"):
+            if key in src:
+                cfg[key] = src[key]
+        src_in = (src.get("inbounds") or [{}])[0]
+        dec = (src_in.get("settings") or {}).get("decryption")
+        if dec is not None:
+            cfg.setdefault("inbounds", [{}])[0].setdefault(
+                "settings", {})["decryption"] = dec
+    domain = config.vwn_conf_get("DOMAIN")
+    if domain:
+        try:
+            domain = validate_domain(domain)
+        except ValueError:
+            domain = ""
+    if domain:
+        rs = (cfg.setdefault("inbounds", [{}])[0]
+              .setdefault("streamSettings", {})
+              .setdefault("realitySettings", {}))
+        rs["serverNames"] = [domain]
+    _write_json(disabled_path, cfg)
+
+
 def enable_reality() -> None:
     from vwn.cores import registry
     backend = registry.get_core()
@@ -651,17 +789,24 @@ def enable_reality() -> None:
         backend.enable_protocol("reality")
         return
     old_conf = _read_nginx_conf()
+    p = os.path.join(config.XRAY_DIR, "xray-reality.json.disabled")
+    if os.path.isfile(p):
+        _sync_disabled_reality(p)
     try:
         _del_disabled("reality")
         _re_render_nginx()
         _restart_nginx_checked()
+        if os.path.isfile(p):
+            os.rename(p, p.removesuffix(".disabled"))
     except Exception:
+        if os.path.isfile(p.removesuffix(".disabled")) and not os.path.isfile(p):
+            try:
+                os.rename(p.removesuffix(".disabled"), p)
+            except OSError:
+                pass
         _add_disabled("reality")
         _restore_nginx_conf(old_conf)
         raise
-    p = os.path.join(config.XRAY_DIR, "xray-reality.json.disabled")
-    if os.path.isfile(p):
-        os.rename(p, p.removesuffix(".disabled"))
     shell.run(["systemctl", "enable", "xray-reality"], check=False)
     shell.run(["systemctl", "start", "xray-reality"], check=False)
     from vwn.modules.sub import rebuild_all_sub_files
@@ -757,7 +902,8 @@ WantedBy=multi-user.target
 def write_xray_units(units_dir: "str | None" = None,
                       xray_bin: "str | None" = None,
                       config_dir: "str | None" = None,
-                      include_ws: "bool | None" = None) -> "list[str]":
+                      include_ws: "bool | None" = None,
+                      only: "list[str] | None" = None) -> "list[str]":
     """Создать unit-файлы reality/grpc/xhttp и, при необходимости, ws."""
     units_dir = units_dir or config.SYSTEMD_DIR
     xray_bin = xray_bin or config.XRAY_BIN
@@ -767,6 +913,8 @@ def write_xray_units(units_dir: "str | None" = None,
     names = ["xray-reality", "xray-grpc", "xray-xhttp"]
     if include_ws:
         names.append("xray-ws")
+    if only is not None:
+        names = [n for n in names if n in only]
     descs = {
         "xray-reality": "Xray Reality Service",
         "xray-grpc": "Xray gRPC Service",
@@ -814,6 +962,7 @@ def provision_configs(domain: str, stub: str, reality_dest: str = "",
     """
     validate_domain(domain)
     validate_url(stub)
+    reality_port = validate_port(reality_port, 1, 65535)
 
     os.makedirs(config.XRAY_DIR, exist_ok=True)
     uuid_ = generate_uuid()
@@ -824,7 +973,11 @@ def provision_configs(domain: str, stub: str, reality_dest: str = "",
 
     if private_key:
         priv = private_key
-        pub = config.vwn_conf_get("REALITY_PUBKEY") or "unknown"
+        pub = derive_reality_public(priv) or ""
+        if not pub:
+            raise RuntimeError(
+                "Не удалось определить REALITY_PUBKEY из private_key"
+            )
     else:
         priv, pub = generate_reality_keypair()
     # Self-steal: serverNames (клиентский SNI) = собственный домен.
@@ -859,40 +1012,11 @@ def provision_configs(domain: str, stub: str, reality_dest: str = "",
                     uuid_, config.XRAY_WS_PORT, ws_path,
                     decryption=decryption)
 
-    tpl = os.path.join(os.path.dirname(__file__), "..", "data", "nginx_loopback.conf")
-    ws_map = ("map $http_upgrade $connection_upgrade {\n"
-              "    default upgrade;\n"
-              "    '' close;\n"
-              "}")
-    ws_location = ("location ^~ " + ws_path + " {\n"
-                   '    if ($http_upgrade !~* "websocket") { return 404; }\n'
-                   "    client_max_body_size 0;\n"
-                   "    proxy_http_version 1.1;\n"
-                   "    proxy_set_header Upgrade $http_upgrade;\n"
-                   "    proxy_set_header Connection $connection_upgrade;\n"
-                   "    proxy_set_header Host $host;\n"
-                   "    proxy_set_header X-Real-IP $remote_addr;\n"
-                   "    proxy_buffering off;\n"
-                   "    proxy_read_timeout 1w;\n"
-                   "    proxy_send_timeout 1w;\n"
-                   "    access_log off;\n"
-                   "    proxy_pass http://127.0.0.1:" + str(config.XRAY_WS_PORT) + ";\n"
-                   "}")
     from vwn.modules.sub import get_disabled_protocols
     disabled = get_disabled_protocols()
-    write_nginx_loopback_config(
-        tpl, config.NGINX_LOOPBACK_CONF,
-        NGINX_BIND="127.0.0.1",
-        NGINX_LOOPBACK_PORT=config.NGINX_LOOPBACK_PORT, DOMAIN=domain, STUB=stub,
-        PROXY_HOST=proxy_host, GRPC_SERVICE=grpc_service, XHTTP_PATH=xhttp_path,
-        WS_PATH=ws_path, XRAY_WS_PORT=config.XRAY_WS_PORT,
-        WS_MAP=ws_map, WS_LOCATION=ws_location,
-        GRPC_LOCATION=("" if "grpc" in disabled else
-                       nginx_grpc_location(grpc_service, config.XRAY_GRPC_PORT)),
-        XHTTP_LOCATION=("" if "xhttp" in disabled else
-                        nginx_xhttp_location(xhttp_path, config.XRAY_XHTTP_PORT)),
-        XRAY_GRPC_PORT=config.XRAY_GRPC_PORT, XRAY_XHTTP_PORT=config.XRAY_XHTTP_PORT,
-    )
+    _re_render_nginx(domain=domain, stub=stub, grpc_service=grpc_service,
+                     xhttp_path=xhttp_path, ws_path=ws_path,
+                     proxy_host=proxy_host)
 
     config.vwn_conf_set("DOMAIN", domain)
     config.vwn_conf_set("STUB_URL", stub)
@@ -913,7 +1037,7 @@ def provision_configs(domain: str, stub: str, reality_dest: str = "",
     if reality_mode == "xhttp":
         set_reality_mode("xhttp", xhttp_path=xhttp_path, xhttp_mode=xhttp_mode,
                          restart=False)
-    units = write_xray_units(include_ws=True)
+    units = write_xray_units(include_ws=("ws" not in disabled))
 
     from vwn.modules.warp import reapply_warp
     reapply_warp()
@@ -953,24 +1077,56 @@ def rebuild_configs(refresh_ip: bool = False) -> None:
     # установки до перехода на gRPC: WS_PATH/xray-ws/config.json → gRPC
     had_legacy = migrate_ws_to_grpc()
 
+    from vwn.modules.sub import get_disabled_protocols
     domain = config.vwn_conf_get("DOMAIN")
-    stub = config.vwn_conf_get("STUB_URL")
-    uuid_ = config.vwn_conf_get("UUID")
-    grpc_service = config.vwn_conf_get("GRPC_SERVICE")
-    xhttp_path = _norm_path(config.vwn_conf_get("XHTTP_PATH") or "")
-    short_id = config.vwn_conf_get("SHORT_ID")
-    reality_port = int(config.vwn_conf_get("REALITY_PORT") or config.REALITY_PUBLIC_PORT)
-    xhttp_mode = config.vwn_conf_get("XHTTP_MODE") or "auto"
-    ws_disabled = False
+    stub = config.vwn_conf_get("STUB_URL") or ""
     try:
-        from vwn.modules.sub import get_disabled_protocols
-        ws_disabled = "ws" in get_disabled_protocols()
-    except Exception:
-        ws_disabled = False
+        stub = validate_url(stub)
+    except ValueError:
+        _logger.warning("STUB_URL=%r некорректен — используется https://example.com", stub)
+        stub = "https://example.com/"
+        config.vwn_conf_set("STUB_URL", stub)
+    uuid_ = config.vwn_conf_get("UUID")
+    raw_grpc_service = config.vwn_conf_get("GRPC_SERVICE")
+    try:
+        grpc_service = validate_grpc_service(raw_grpc_service or "")
+    except ValueError:
+        grpc_service = "grpc"
+        _logger.warning("GRPC_SERVICE=%r некорректен — используется grpc",
+                        raw_grpc_service)
+        config.vwn_conf_set("GRPC_SERVICE", grpc_service)
+    raw_xhttp = config.vwn_conf_get("XHTTP_PATH") or ""
+    try:
+        xhttp_path = _norm_path(raw_xhttp)
+    except ValueError:
+        xhttp_path = "/"
+    if xhttp_path == "/":
+        xhttp_path = _norm_path(system.generate_random_path())
+        _logger.warning("XHTTP_PATH=%r некорректен — сгенерирован %s",
+                     raw_xhttp, xhttp_path)
+        config.vwn_conf_set("XHTTP_PATH", xhttp_path)
+    short_id = config.vwn_conf_get("SHORT_ID")
+    raw_port = config.vwn_conf_get("REALITY_PORT")
+    try:
+        reality_port = validate_port(raw_port or config.REALITY_PUBLIC_PORT, 1, 65535)
+    except ValueError:
+        _logger.warning("REALITY_PORT=%r некорректен — используется %s",
+                     raw_port, config.REALITY_PUBLIC_PORT)
+        reality_port = config.REALITY_PUBLIC_PORT
+    config.vwn_conf_set("REALITY_PORT", str(reality_port))
+    xhttp_mode = config.vwn_conf_get("XHTTP_MODE") or "auto"
+    ws_disabled = "ws" in get_disabled_protocols()
     ws_on = (not had_legacy) and (not ws_disabled)
-    ws_path = _norm_path(config.vwn_conf_get("WS_PATH") or "")
-    if not all([domain, stub, uuid_, grpc_service, config.vwn_conf_get("XHTTP_PATH"),
-                short_id]):
+    raw_ws = config.vwn_conf_get("WS_PATH") or ""
+    try:
+        ws_path = _norm_path(raw_ws)
+    except ValueError:
+        ws_path = "/"
+    if ws_on and ws_path == "/":
+        ws_path = _norm_path(system.generate_random_path())
+        _logger.warning("WS_PATH=%r некорректен — сгенерирован %s", raw_ws, ws_path)
+        config.vwn_conf_set("WS_PATH", ws_path)
+    if not all([domain, stub, uuid_, grpc_service, xhttp_path, short_id]):
         raise RuntimeError("Конфиг неполный — сначала выполните vwn install")
 
     reality_path = os.path.join(config.XRAY_DIR, "xray-reality.json")
@@ -1049,7 +1205,7 @@ def rebuild_configs(refresh_ip: bool = False) -> None:
                 )
 
     from vwn.modules.users import apply_users_to_configs
-    apply_users_to_configs()
+    apply_users_to_configs(restart=False, backend="xray")
     if reality_disabled:
         os.replace(reality_path, reality_path + ".disabled")
     _re_render_nginx()
@@ -1072,15 +1228,39 @@ def _re_render_nginx(**overrides) -> None:
     from urllib.parse import urlparse
     tpl = os.path.join(os.path.dirname(__file__), "..", "data", "nginx_loopback.conf")
     domain = overrides.get("domain") or config.vwn_conf_get("DOMAIN") or "example.com"
-    stub = overrides.get("stub") or config.vwn_conf_get("STUB_URL") or "https://example.com"
+    try:
+        validate_domain(domain)
+    except ValueError:
+        _logger.warning("DOMAIN=%r некорректен — используется example.com", domain)
+        domain = "example.com"
+    stub = overrides.get("stub") or config.vwn_conf_get("STUB_URL") or "https://example.com/"
+    try:
+        validate_url(stub)
+    except ValueError:
+        _logger.warning("STUB_URL=%r некорректен — используется https://example.com", stub)
+        stub = "https://example.com/"
     grpc_service = (overrides.get("grpc_service")
                     or config.vwn_conf_get("GRPC_SERVICE") or "grpc")
-    xhttp_path = _norm_path(overrides.get("xhttp_path")
-                            or config.vwn_conf_get("XHTTP_PATH") or "/xhttp")
-    ws_path = _norm_path(overrides.get("ws_path")
-                         or config.vwn_conf_get("WS_PATH") or "")
+    try:
+        grpc_service = validate_grpc_service(grpc_service)
+    except ValueError:
+        _logger.warning("GRPC_SERVICE=%r некорректен — используется grpc", grpc_service)
+        grpc_service = "grpc"
+    if "xhttp_path" in overrides:
+        xhttp_path = (_norm_path(overrides["xhttp_path"])
+                      if overrides["xhttp_path"] else "/xhttp")
+    else:
+        xhttp_path = _conf_path(config.vwn_conf_get("XHTTP_PATH") or "",
+                                "/xhttp", "XHTTP_PATH") or "/xhttp"
+    if "ws_path" in overrides:
+        ws_path = _norm_path(overrides["ws_path"]) if overrides["ws_path"] else ""
+    else:
+        ws_path = _conf_path(config.vwn_conf_get("WS_PATH") or "", "", "WS_PATH")
     proxy_host = overrides.get("proxy_host") or urlparse(stub).netloc or domain
-    ws_on = os.path.isfile(os.path.join(config.XRAY_DIR, "ws.json")) and bool(ws_path)
+    from vwn.modules.sub import get_disabled_protocols
+    disabled = get_disabled_protocols()
+    ws_on = (os.path.isfile(os.path.join(config.XRAY_DIR, "ws.json"))
+             and bool(ws_path) and "ws" not in disabled)
     if ws_on:
         ws_map = ("map $http_upgrade $connection_upgrade {\n"
                   "    default upgrade;\n    '' close;\n}")
@@ -1103,10 +1283,8 @@ def _re_render_nginx(**overrides) -> None:
         ws_location = ""
     try:
         system._write_nginx_main_conf()
-    except OSError:
-        pass
-    from vwn.modules.sub import get_disabled_protocols
-    disabled = get_disabled_protocols()
+    except OSError as exc:
+        _logger.warning("не удалось записать %s: %s", config.NGINX_MAIN_CONF, exc)
     public = "reality" in disabled
     bind = "0.0.0.0" if public else "127.0.0.1"
     nginx_port = 443 if public else config.NGINX_LOOPBACK_PORT
@@ -1124,6 +1302,30 @@ def _re_render_nginx(**overrides) -> None:
         XRAY_GRPC_PORT=config.XRAY_GRPC_PORT, XRAY_XHTTP_PORT=config.XRAY_XHTTP_PORT,
     )
 
+
+def _re_render_nginx_checked(**overrides) -> None:
+    """Отрендерить loopback-nginx, проверить `nginx -t` и откатить при ошибке."""
+    old_conf = _read_nginx_conf()
+    _re_render_nginx(**overrides)
+    try:
+        shell.run(["nginx", "-t"], check=True, capture=True, timeout=15)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+        if old_conf is None:
+            try:
+                os.remove(config.NGINX_LOOPBACK_CONF)
+            except OSError:
+                pass
+        else:
+            try:
+                with open(config.NGINX_LOOPBACK_CONF, "w", encoding="utf-8") as fh:
+                    fh.write(old_conf)
+            except OSError as write_exc:
+                _logger.warning("не удалось откатить %s: %s",
+                             config.NGINX_LOOPBACK_CONF, write_exc)
+        detail = ""
+        if isinstance(exc, subprocess.CalledProcessError):
+            detail = ((exc.stderr or exc.stdout or "") or "").strip()[-500:]
+        raise RuntimeError(f"nginx config invalid: {detail or exc}") from exc
 
 def read_grpc_xhttp_info() -> dict:
     grpc_cfg = _read_json(os.path.join(config.XRAY_DIR, "grpc.json"))
@@ -1186,13 +1388,15 @@ def update_grpc_service(name: str) -> None:
     cfg = _read_json(p)
     if cfg is None:
         raise RuntimeError("gRPC не установлен")
+    # Сначала проверяем nginx с новым именем: при провале nginx -t ничего
+    # в grpc.json/vwn.conf не меняем (иначе конфиги расходятся).
+    _re_render_nginx_checked(grpc_service=name)
     ib = cfg.get("inbounds", [{}])[0]
     ss = ib.setdefault("streamSettings", {})
     gs = ss.setdefault("grpcSettings", {})
     gs["serviceName"] = name
     _write_json(p, cfg)
     config.vwn_conf_set("GRPC_SERVICE", name)
-    _re_render_nginx()
     from vwn.modules.sub import rebuild_all_sub_files
     rebuild_all_sub_files()
     shell.run(["systemctl", "restart", "xray-grpc"], check=False)
@@ -1217,13 +1421,13 @@ def update_xhttp_path(path: str) -> None:
     if cfg is None:
         raise RuntimeError("XHTTP не установлен")
     path = _norm_path(path)
+    _re_render_nginx_checked(xhttp_path=path)
     ib = cfg.get("inbounds", [{}])[0]
     ss = ib.setdefault("streamSettings", {})
     xhs = ss.setdefault("xhttpSettings", {})
     xhs["path"] = path
     _write_json(p, cfg)
     config.vwn_conf_set("XHTTP_PATH", path)
-    _re_render_nginx()
     from vwn.modules.sub import rebuild_all_sub_files
     rebuild_all_sub_files()
     shell.run(["systemctl", "restart", "xray-xhttp"], check=False)
@@ -1238,15 +1442,17 @@ def update_domain(domain: str) -> None:
     затем вызывайте update_domain.
     """
     validate_domain(domain)
+    _re_render_nginx_checked(domain=domain)
     config.vwn_conf_set("DOMAIN", domain)
     config.vwn_conf_set("REALITY_DEST", f"{domain}:443")
     p = os.path.join(config.XRAY_DIR, "xray-reality.json")
-    cfg = _read_json(p)
-    if cfg is not None:
-        cfg["inbounds"][0]["streamSettings"]["realitySettings"]["serverNames"] = [domain]
-        _write_json(p, cfg)
+    for rp in (p, p + ".disabled"):
+        cfg = _read_json(rp)
+        if cfg is not None:
+            cfg["inbounds"][0]["streamSettings"]["realitySettings"]["serverNames"] = [domain]
+            _write_json(rp, cfg)
+    if _read_json(p) is not None:
         shell.run(["systemctl", "restart", "xray-reality"], check=False)
-    _re_render_nginx(domain=domain)
     from vwn.modules.sub import rebuild_all_sub_files
     rebuild_all_sub_files()
     shell.run(["systemctl", "reload", "nginx"], check=False)
@@ -1254,12 +1460,11 @@ def update_domain(domain: str) -> None:
 
 def update_stub_url(url: str) -> None:
     from urllib.parse import urlparse
+    validate_url(url)
     parsed = urlparse(url)
-    if not parsed.scheme or not parsed.netloc:
-        raise ValueError("Неверный URL — нужен https://...")
     proxy_host = parsed.netloc
+    _re_render_nginx_checked(stub=url, proxy_host=proxy_host)
     config.vwn_conf_set("STUB_URL", url)
-    _re_render_nginx(stub=url, proxy_host=proxy_host)
     shell.run(["systemctl", "reload", "nginx"], check=False)
 
 
@@ -1273,7 +1478,7 @@ def check_cert(domain: str) -> dict:
         r = shell.run(["openssl", "x509", "-in", cert, "-noout",
                         "-enddate", "-subject", "-ext", "subjectAltName"],
                        capture=True, check=False)
-        if r.returncode != 0:
+        if r is None or r.returncode != 0:
             return {"valid": False, "reason": "openssl_error"}
         lines = r.stdout or ""
         end_date = ""
@@ -1284,26 +1489,56 @@ def check_cert(domain: str) -> dict:
             return {"valid": False, "reason": "no_enddate"}
         fmt = "%b %d %H:%M:%S %Y %Z"
         try:
-            expires = datetime.strptime(end_date, fmt)
-            days_left = (expires - datetime.now()).days
+            from datetime import timezone
+            expires = datetime.strptime(end_date, fmt).replace(
+                tzinfo=timezone.utc)
+            days_left = (expires - datetime.now(timezone.utc)).days
         except ValueError:
             return {"valid": False, "reason": "parse_error"}
-        cert_domain = ""
-        for line in lines.splitlines():
-            if "DNS:" in line:
-                m = re.search(r"DNS:([^,\s]+)", line)
-                if m:
-                    cert_domain = m.group(1)
+        sans = re.findall(r"DNS:([^,\s]+)", lines)
+        cert_domain = sans[0] if sans else ""
+        if not cert_domain:
+            for line in lines.splitlines():
+                if line.startswith("subject="):
+                    m = re.search(r"CN\s*=\s*([^,/\s]+)", line)
+                    if m:
+                        cert_domain = m.group(1)
                     break
+        names = {n.lower() for n in sans}
+        if cert_domain:
+            names.add(cert_domain.lower())
+
+        def _matches(name: str, host: str) -> bool:
+            name = name.lower().rstrip(".")
+            host = host.lower().rstrip(".")
+            if name == host:
+                return True
+            if name.startswith("*."):
+                suffix = name[1:]
+                return host.endswith(suffix) and host.count(".") == name.count(".")
+            return False
+
+        matched = bool(domain) and any(_matches(n, domain) for n in names)
+        if domain and not matched:
+            return {
+                "valid": False,
+                "reason": "domain_mismatch",
+                "domain": cert_domain,
+                "domains": sans,
+                "domain_match": False,
+                "days_left": days_left,
+                "expires": end_date,
+            }
         return {
             "valid": True,
             "domain": cert_domain,
+            "domains": sans,
+            "domain_match": matched,
             "days_left": days_left,
             "expires": end_date,
         }
     except Exception:
         return {"valid": False, "reason": "error"}
-
 
 def renew_ssl(domain: str, method: str = "standalone",
               cf_email: str = "", cf_key: str = "") -> None:
@@ -1331,21 +1566,65 @@ def _toggle_protocol(proto: str, on: bool) -> None:
         return
     svc, name = _PROTOCOLS[proto]
     p = os.path.join(config.XRAY_DIR, name)
+    prev_disabled = config.vwn_conf_get("DISABLED_PROTOCOLS")
+    renamed = False
+
+    def _restore_disabled() -> None:
+        if prev_disabled is None:
+            config.vwn_conf_del("DISABLED_PROTOCOLS")
+        else:
+            config.vwn_conf_set("DISABLED_PROTOCOLS", prev_disabled)
+
+    ws_unit_created = False
     if on:
         if os.path.isfile(p + ".disabled"):
             os.rename(p + ".disabled", p)
+            renamed = True
+        if proto == "ws":
+            ws_unit = os.path.join(config.SYSTEMD_DIR, svc + ".service")
+            ws_unit_created = not os.path.isfile(ws_unit)
+            write_xray_units(include_ws=True, only=["xray-ws"])
+            try:
+                from vwn.modules import privacy
+                if privacy.flag_enabled():
+                    privacy._systemd_output(svc, "disable")
+            except Exception as exc:
+                _logger.warning("не удалось восстановить privacy drop-in %s: %s",
+                                svc, exc)
+            shell.run(["systemctl", "daemon-reload"], check=False)
+        _del_disabled(proto)
+        try:
+            _re_render_nginx_checked()
+        except Exception:
+            if renamed and os.path.isfile(p):
+                os.rename(p, p + ".disabled")
+            if ws_unit_created:
+                try:
+                    os.remove(os.path.join(config.SYSTEMD_DIR, svc + ".service"))
+                except OSError:
+                    pass
+            _restore_disabled()
+            raise
         shell.run(["systemctl", "enable", svc], check=False)
         shell.run(["systemctl", "start", svc], check=False)
-        _del_disabled(proto)
     else:
         shell.run(["systemctl", "stop", svc], check=False)
         shell.run(["systemctl", "disable", svc], check=False)
         if os.path.isfile(p):
             os.rename(p, p + ".disabled")
+            renamed = True
         _add_disabled(proto)
+        try:
+            _re_render_nginx_checked()
+        except Exception:
+            if renamed and os.path.isfile(p + ".disabled"):
+                os.rename(p + ".disabled", p)
+            _restore_disabled()
+            shell.run(["systemctl", "enable", svc], check=False)
+            shell.run(["systemctl", "start", svc], check=False)
+            raise
     from vwn.modules.sub import rebuild_all_sub_files
     rebuild_all_sub_files()
-    _re_render_nginx()
     shell.run(["systemctl", "reload", "nginx"], check=False)
 
 
@@ -1379,13 +1658,13 @@ def update_ws_path(path: str) -> None:
     if cfg is None:
         raise RuntimeError("WS не установлен")
     path = _norm_path(path)
+    _re_render_nginx_checked(ws_path=path)
     ib = cfg.get("inbounds", [{}])[0]
     ss = ib.setdefault("streamSettings", {})
     wss = ss.setdefault("wsSettings", {})
     wss["path"] = path
     _write_json(p, cfg)
     config.vwn_conf_set("WS_PATH", path)
-    _re_render_nginx()
     from vwn.modules.sub import rebuild_all_sub_files
     rebuild_all_sub_files()
     shell.run(["systemctl", "restart", "xray-ws"], check=False)
@@ -1440,19 +1719,17 @@ def resolve_vless_policy(force_new_keys: bool = False,
 def enable_vless_encryption(force_new_keys: bool = False) -> None:
     print("  Внимание: старые клиенты без поддержки VLESS Encryption перестанут работать")
     resolve_vless_policy(force=True, force_new_keys=force_new_keys)
-    from vwn.cores import registry
+    from vwn.cores import refresh, registry
     backend = registry.get_core()
     backend.rebuild()
-    for svc in backend.services:
-        shell.run(["systemctl", "restart", svc], check=False)
+    refresh.restart_active_services()
 
 
 def disable_vless_encryption() -> None:
     config.vwn_conf_set("VLESS_DECRYPTION", "none")
     config.vwn_conf_del("VLESS_ENCRYPTION")
-    from vwn.cores import keystore, registry
+    from vwn.cores import keystore, refresh, registry
     keystore.set("VLESS_DECRYPTION", "none", overwrite=True)
     backend = registry.get_core()
     backend.rebuild()
-    for svc in backend.services:
-        shell.run(["systemctl", "restart", svc], check=False)
+    refresh.restart_active_services()

@@ -76,7 +76,7 @@ def test_global_guard_removes_other_global(monkeypatch, tmp_path):
     cfg = {"routing": {"rules": [
         {"type": "field", "port": "0-65535", "outboundTag": "warp"},
         {"type": "field", "domain": ["geosite:netflix"], "outboundTag": "psiphon"},
-    ]}, "outbounds": []}
+    ]}, "outbounds": [{"tag": "psiphon", "protocol": "socks"}]}
     p = tmp_path / "grpc.json"
     with open(p, "w") as f:
         json.dump(cfg, f)
@@ -105,7 +105,7 @@ def test_global_guard_allows_split(monkeypatch, tmp_path):
     monkeypatch.setattr(vc, "XRAY_DIR", str(tmp_path))
     cfg = {"routing": {"rules": [
         {"type": "field", "port": "0-65535", "outboundTag": "warp"},
-    ]}, "outbounds": []}
+    ]}, "outbounds": [{"tag": "psiphon", "protocol": "socks"}]}
     p = tmp_path / "grpc.json"
     with open(p, "w") as f:
         json.dump(cfg, f)
@@ -129,12 +129,14 @@ def test_switch_split_uses_whoer_net_when_no_domains(monkeypatch, tmp_path):
     from vwn.tui import tunnel_menu
     from vwn.core import config as vc
     monkeypatch.setattr(vc, "XRAY_DIR", str(tmp_path))
-    cfg = {"routing": {"rules": []}, "outbounds": []}
+    cfg = {"routing": {"rules": []},
+           "outbounds": [{"tag": "psiphon", "protocol": "socks"}]}
     p = tmp_path / "grpc.json"
     with open(p, "w") as f:
         json.dump(cfg, f)
     with open(tmp_path / "xhttp.json", "w") as f:
-        json.dump({"routing": {"rules": []}, "outbounds": []}, f)
+        json.dump({"routing": {"rules": []},
+                   "outbounds": [{"tag": "psiphon", "protocol": "socks"}]}, f)
 
     tunnel_menu._switch_tunnel_mode("psiphon", "Split")
 
@@ -152,15 +154,16 @@ def test_switch_split_uses_saved_domains(monkeypatch, tmp_path):
     from vwn.tui import tunnel_menu
     from vwn.core import config as vc
     monkeypatch.setattr(vc, "XRAY_DIR", str(tmp_path))
-    cfg = {"routing": {"rules": []}, "outbounds": []}
+    cfg = {"routing": {"rules": []},
+           "outbounds": [{"tag": "psiphon", "protocol": "socks"}]}
     p = tmp_path / "grpc.json"
     with open(p, "w") as f:
         json.dump(cfg, f)
     with open(tmp_path / "xhttp.json", "w") as f:
-        json.dump({"routing": {"rules": []}, "outbounds": []}, f)
+        json.dump({"routing": {"rules": []},
+                   "outbounds": [{"tag": "psiphon", "protocol": "socks"}]}, f)
 
     from vwn.modules import _domains
-    monkeypatch.setattr(_domains, "XRAY_DIR", str(tmp_path))
     domains_file = tmp_path / "psiphon_domains.txt"
     domains_file.write_text("google.com\nyoutube.com\n", encoding="utf-8")
 
@@ -247,7 +250,6 @@ def test_domains_apply_empty_preserves_outbound(monkeypatch, tmp_path):
     from vwn.modules import _domains
     from vwn.core import config as vc
     monkeypatch.setattr(vc, "XRAY_DIR", str(tmp_path))
-    monkeypatch.setattr(_domains, "XRAY_DIR", str(tmp_path))
 
     cfg = {"routing": {"rules": [
         {"type": "field", "domain": ["domain:example.com"], "outboundTag": "warp-native"},
@@ -275,7 +277,6 @@ def test_add_domain_blocked_in_global(monkeypatch, tmp_path):
     from vwn.modules import _domains
     from vwn.core import config as vc
     monkeypatch.setattr(vc, "XRAY_DIR", str(tmp_path))
-    monkeypatch.setattr(_domains, "XRAY_DIR", str(tmp_path))
 
     cfg = {"routing": {"rules": [
         {"type": "field", "port": "0-65535", "outboundTag": "warp-native"},
@@ -294,7 +295,6 @@ def test_add_domain_allowed_in_split(monkeypatch, tmp_path):
     from vwn.modules import _domains
     from vwn.core import config as vc
     monkeypatch.setattr(vc, "XRAY_DIR", str(tmp_path))
-    monkeypatch.setattr(_domains, "XRAY_DIR", str(tmp_path))
 
     cfg = {"routing": {"rules": [
         {"type": "field", "domain": ["domain:existing.com"], "outboundTag": "warp-native"},
@@ -313,7 +313,6 @@ def test_add_domain_blocked_in_global_psiphon(monkeypatch, tmp_path):
     from vwn.modules import _domains
     from vwn.core import config as vc
     monkeypatch.setattr(vc, "XRAY_DIR", str(tmp_path))
-    monkeypatch.setattr(_domains, "XRAY_DIR", str(tmp_path))
 
     cfg = {"routing": {"rules": [
         {"type": "field", "port": "0-65535", "outboundTag": "psiphon"},
@@ -331,7 +330,6 @@ def test_add_domain_blocked_in_global_relay(monkeypatch, tmp_path):
     from vwn.modules import _domains
     from vwn.core import config as vc
     monkeypatch.setattr(vc, "XRAY_DIR", str(tmp_path))
-    monkeypatch.setattr(_domains, "XRAY_DIR", str(tmp_path))
 
     cfg = {"routing": {"rules": [
         {"type": "field", "port": "0-65535", "outboundTag": "relay"},
@@ -375,3 +373,124 @@ def test_insert_before_catchall_tor_global():
     tunnels.insert_before_catchall(rules, {"type": "field", "port": "0-65535", "outboundTag": "tor"})
     tags = [r.get("outboundTag") for r in rules]
     assert tags == ["block", "tor", "free"]
+
+
+# ── C2/M1/C19: outbound независимо от режима, домены WARP, статус ──
+
+def test_switch_global_without_installed_tunnel_raises(monkeypatch, tmp_path):
+    from vwn.tui import tunnel_menu
+    from vwn.core import config as vc
+    from vwn.modules import psiphon
+    monkeypatch.setattr(vc, "XRAY_DIR", str(tmp_path))
+    monkeypatch.setattr(psiphon, "BIN", str(tmp_path / "no-psiphon"))
+    cfg = {"routing": {"rules": []}, "outbounds": [{"tag": "free", "protocol": "freedom"}]}
+    p = tmp_path / "grpc.json"
+    p.write_text(json.dumps(cfg), encoding="utf-8")
+    with pytest.raises(RuntimeError):
+        tunnel_menu._switch_tunnel_mode("psiphon", "Global")
+    assert json.loads(p.read_text(encoding="utf-8"))["routing"]["rules"] == []
+
+
+def test_switch_split_warp_uses_warp_domains(monkeypatch, tmp_path):
+    from vwn.tui import tunnel_menu
+    from vwn.core import config as vc
+    from vwn.modules import _domains
+    monkeypatch.setattr(vc, "XRAY_DIR", str(tmp_path))
+    vc.vwn_conf_set("WARP_METHOD", "native")
+    cfg = {"routing": {"rules": [
+        {"type": "field", "port": "0-65535", "outboundTag": "free"},
+    ]}, "outbounds": [{"tag": "warp-native", "protocol": "wireguard"}]}
+    p = tmp_path / "grpc.json"
+    p.write_text(json.dumps(cfg), encoding="utf-8")
+    (tmp_path / "warp_domains.txt").write_text("example.com\n", encoding="utf-8")
+
+    tunnel_menu._switch_tunnel_mode("warp", "Split")
+
+    rules = json.loads(p.read_text(encoding="utf-8"))["routing"]["rules"]
+    split_rules = [r for r in rules if r.get("outboundTag") == "warp-native" and r.get("domain")]
+    assert len(split_rules) == 1
+    assert split_rules[0]["domain"] == ["domain:example.com"]
+
+
+def test_tunnel_mode_current_from_state_for_mihomo(monkeypatch, tmp_path):
+    from vwn.core import config as vc, tunnel_state
+    monkeypatch.setattr(vc, "XRAY_DIR", str(tmp_path))
+    monkeypatch.setattr(vc, "core_name", lambda: "mihomo")
+    tunnel_state.save({
+        "outbounds": [{"tag": "tor", "protocol": "socks",
+                       "settings": {"address": "127.0.0.1", "port": 40003}}],
+        "routing": {"rules": [
+            {"type": "field", "port": "0-65535", "outboundTag": "tor"},
+        ]},
+    })
+    assert tunnels.get_tunnel_mode_current("tor") == "Global"
+
+
+def test_tunnel_mode_current_from_first_existing_config(monkeypatch, tmp_path):
+    from vwn.core import config as vc
+    monkeypatch.setattr(vc, "XRAY_DIR", str(tmp_path))
+    cfg = {"routing": {"rules": [
+        {"type": "field", "port": "0-65535", "outboundTag": "tor"},
+    ]}, "outbounds": []}
+    (tmp_path / "xray-reality.json").write_text(json.dumps(cfg), encoding="utf-8")
+    assert tunnels.get_tunnel_mode_current("tor") == "Global"
+
+
+def test_domains_apply_inserts_missing_split_rule(monkeypatch, tmp_path):
+    from vwn.modules import _domains
+    from vwn.core import config as vc
+    monkeypatch.setattr(vc, "XRAY_DIR", str(tmp_path))
+    cfg = {"routing": {"rules": [
+        {"type": "field", "ip": ["geoip:private"], "outboundTag": "block"},
+        {"type": "field", "port": "0-65535", "outboundTag": "free"},
+    ]}, "outbounds": [{"tag": "psiphon", "protocol": "socks",
+                       "settings": {"address": "127.0.0.1", "port": 40002}}]}
+    p = tmp_path / "grpc.json"
+    p.write_text(json.dumps(cfg), encoding="utf-8")
+
+    assert _domains.add_domain("psiphon", "example.com") is True
+
+    rules = json.loads(p.read_text(encoding="utf-8"))["routing"]["rules"]
+    assert rules[-1]["outboundTag"] == "free"
+    split = [r for r in rules if r.get("outboundTag") == "psiphon"]
+    assert len(split) == 1 and split[0]["domain"] == ["domain:example.com"]
+
+
+def test_domains_apply_without_outbound_returns_false(monkeypatch, tmp_path):
+    from vwn.modules import _domains
+    from vwn.core import config as vc
+    monkeypatch.setattr(vc, "XRAY_DIR", str(tmp_path))
+    cfg = {"routing": {"rules": [
+        {"type": "field", "port": "0-65535", "outboundTag": "free"},
+    ]}, "outbounds": []}
+    p = tmp_path / "grpc.json"
+    p.write_text(json.dumps(cfg), encoding="utf-8")
+
+    assert _domains.add_domain("psiphon", "example.com") is False
+    assert not (tmp_path / "psiphon_domains.txt").exists()
+
+
+def test_switch_global_restores_installed_relay_outbound(monkeypatch, tmp_path):
+    from vwn.tui import tunnel_menu
+    from vwn.core import config as vc
+    from vwn.modules import relay, sub
+    monkeypatch.setattr(vc, "XRAY_DIR", str(tmp_path))
+    monkeypatch.setattr(relay, "CONFIG", str(tmp_path / "relay.json"))
+    (tmp_path / "relay.json").write_text(
+        json.dumps({"protocol": "socks", "host": "1.2.3.4", "port": 1080}),
+        encoding="utf-8")
+    cfg = {"routing": {"rules": [
+        {"type": "field", "port": "0-65535", "outboundTag": "free"},
+    ]}, "outbounds": [{"tag": "free", "protocol": "freedom"}]}
+    p = tmp_path / "grpc.json"
+    p.write_text(json.dumps(cfg), encoding="utf-8")
+    monkeypatch.setattr(sub, "rebuild_all_sub_files", lambda *a, **k: None)
+
+    tunnel_menu._switch_tunnel_mode("relay", "Global")
+
+    res = json.loads(p.read_text(encoding="utf-8"))
+    relay_out = [o for o in res["outbounds"] if o.get("tag") == "relay"]
+    assert len(relay_out) == 1
+    assert relay_out[0]["settings"] == {"address": "1.2.3.4", "port": 1080}
+    assert [r for r in res["routing"]["rules"]
+            if r.get("outboundTag") == "relay" and r.get("port") == "0-65535"]

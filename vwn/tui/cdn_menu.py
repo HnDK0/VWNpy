@@ -1,8 +1,11 @@
 """Подменю CDN."""
 
+from collections.abc import Callable
+
 from vwn.core import config
 from vwn.core.color import console
-from vwn.tui.helpers import edit_list_in_editor, run_task, wait_key
+from vwn.tui.helpers import (ask_index, confirm, edit_list_in_editor, menu_loop,
+                             run_task, wait_key)
 
 
 def _conf_int(key: str, default: int) -> int:
@@ -21,27 +24,29 @@ def _cdn_menu_scanner_settings() -> None:
         ("CDN_SCAN_TIMEOUT", "Таймаут (сек)", 3, 1, 100000),
         ("CDN_TOP_COUNT", "Показывать IP XHTTP/WS", 1, 1, 10),
     ]
-    vals = [str(_conf_int(k, d)) for k, _, d, _, _ in items]
-    while True:
+    vals = {key: str(_conf_int(key, default)) for key, _, default, _, _ in items}
+
+    def render() -> None:
         console.print("\n[bold]Настройки сканера[/]")
-        for i, ((_, label, _, _, _), v) in enumerate(zip(items, vals), 1):
-            console.print(f"  {i}. {label}: {v}")
-        console.print("  0. Назад")
-        val = input("> ").strip()
-        if val == "0":
-            break
-        if val.isdigit() and 1 <= int(val) <= len(items):
-            i = int(val) - 1
-            key, label, _, lo, hi = items[i]
-            new_v = input(f"  {label} [{vals[i]}]: ").strip()
+
+    def change(key: str, label: str, lo: int, hi: int):
+        def _do() -> None:
+            new_v = input(f"  {label} [{vals[key]}]: ").strip()
             if not new_v:
-                continue
+                return
             if not (new_v.isdigit() and lo <= int(new_v) <= hi):
                 console.print(f"  [red]Нужно целое число от {lo} до {hi}[/]")
-                continue
+                return
             config.vwn_conf_set(key, str(int(new_v)))
-            vals[i] = str(int(new_v))
+            vals[key] = str(int(new_v))
             console.print("  [bright_green]Сохранено[/]")
+        return _do
+
+    def build() -> list[tuple[str, Callable[[], object]]]:
+        return [(f"{label}: {vals[key]}", change(key, label, lo, hi))
+                for key, label, _, lo, hi in items]
+
+    menu_loop(build, render)
 
 
 def manage_cdn() -> None:
@@ -51,7 +56,8 @@ def manage_cdn() -> None:
                                   domains_list, domains_add, domains_remove,
                                   init_sources, install_watcher, remove_watcher)
     init_sources()
-    while True:
+
+    def render() -> None:
         s = status()
         mode_str = s["mode"]
         ip_str = s["ip"] or "нет"
@@ -64,98 +70,140 @@ def manage_cdn() -> None:
         console.print("\n[bold]CDN[/]")
         console.print(f"  Режим: {mode_str}  |  Активный IP: {ip_str}{ping_str}")
         console.print(f"  Вотчер: {w_str}  |  Кэш: {s['found_count']} IP  |  Скан: {cnt}×{wk}w/{to}s  |  top={top}")
-        console.print("  1. Выключить (основной домен)")
-        console.print("  2. Ручной (фикс. IP/домен)")
-        console.print("  3. Авто — резолв доменов")
-        console.print("  4. Авто — сканер (кэш)")
-        console.print("  5. Сканировать новые IP")
-        console.print("  6. Выбрать лучший из кэша")
-        console.print("  7. Добавить домен в список")
-        console.print("  8. Удалить домен из списка")
-        console.print("  9. Редактировать список доменов")
-        console.print(" 10. Заблокировать текущий IP")
-        console.print(" 11. Показать/очистить чёрный список")
-        console.print(" 12. Установить/удалить вотчер")
-        console.print(" 13. Проверить IP")
-        console.print(" 14. Настройки сканера")
-        console.print(" 15. Редактировать список IP (cdn_ips.txt)")
-        console.print(" 16. Редактировать кэш сканера (cdn_found.txt)")
-        console.print("  0. Назад")
-        val = input("> ").strip()
-        if val == "0":
-            break
-        elif val == "1":
-            run_task("CDN выкл", lambda: set_mode("off"))
-        elif val == "2":
-            ip = input("  IP или домен: ").strip()
-            if ip:
-                run_task("Применить ручной", lambda: (set_mode("manual"), apply_ip(ip)))
-        elif val == "3":
-            run_task("Авто-резолв", lambda: set_mode("auto_resolve"))
-        elif val == "4":
-            run_task("Авто-сканер", lambda: set_mode("auto_scan"))
-        elif val == "5":
-            run_task("Сканирование", lambda: scan(foreground=True))
-        elif val == "6":
-            ip = find_best((config.vwn_conf_get("CDN_MODE") or ""))
-            if ip:
-                run_task("Применить лучший", lambda: apply_ip(ip))
-            else:
-                console.print("  [yellow]Нет кандидатов[/]")
-        elif val == "7":
-            d = input("  Домен: ").strip()
-            if d:
-                run_task("Добавление домена", lambda: domains_add(d))
-        elif val == "8":
-            doms = domains_list()
-            if not doms:
-                console.print("  [yellow]Нет доменов[/]"); wait_key(); continue
-            for i, d in enumerate(doms, 1):
-                console.print(f"  {i}. {d}")
-            n = input("  Номер: ").strip()
-            if n.isdigit() and 1 <= int(n) <= len(doms):
-                run_task("Удаление домена", lambda: domains_remove(int(n) - 1))
-        elif val == "9":
-            from vwn.modules.cdn import DOMAINS_FILE
-            edit_list_in_editor(DOMAINS_FILE)
-        elif val == "10":
-            ip = s["ip"]
-            if ip:
-                run_task("Чёрный список", lambda: blacklist_add(ip))
-                best = find_best((config.vwn_conf_get("CDN_MODE") or ""), ip)
-                if best:
-                    run_task("Применение нового IP", lambda: apply_ip(best))
-                else:
-                    console.print("  [yellow]Нет доступных IP для замены[/]")
-        elif val == "11":
-            bl = blacklist_list()
-            if bl:
-                for ip in bl:
-                    console.print(f"  {ip}")
-                if input("  Очистить чёрный список? (y/N): ").strip().lower() == "y":
-                    blacklist_clear()
-                    console.print("  [bright_green]Очищен[/]")
-            else:
-                console.print("  [yellow]Пусто[/]")
-        elif val == "12":
-            if s["watcher"]:
-                run_task("Удаление вотчера", remove_watcher)
-            else:
-                run_task("Установка вотчера", install_watcher)
-        elif val == "13":
-            ip = input("  IP для проверки: ").strip()
-            if ip:
-                ms = ping(ip)
-                if ms < 9999:
-                    console.print(f"  [bright_green]ДОСТУПЕН[/] ({ms}ms)")
-                else:
-                    console.print("  [red]Недоступен[/]")
-        elif val == "14":
-            _cdn_menu_scanner_settings()
-        elif val == "15":
-            from vwn.modules.cdn import IPS_FILE
-            edit_list_in_editor(IPS_FILE)
-        elif val == "16":
-            from vwn.modules.cdn import FOUND_FILE
-            edit_list_in_editor(FOUND_FILE)
+
+    def off() -> None:
+        if not confirm("Выключить CDN (основной домен)?"):
+            return
+        run_task("CDN выкл", lambda: set_mode("off"))
         wait_key()
+
+    def manual() -> None:
+        ip = input("  IP или домен: ").strip()
+        if ip:
+            def _apply() -> bool:
+                set_mode("manual")
+                return apply_ip(ip)
+            run_task("Применить ручной", _apply)
+            wait_key()
+
+    def auto_resolve() -> None:
+        run_task("Авто-резолв", lambda: set_mode("auto_resolve"))
+        wait_key()
+
+    def auto_scan() -> None:
+        run_task("Авто-сканер", lambda: set_mode("auto_scan"))
+        wait_key()
+
+    def scan_now() -> None:
+        run_task("Сканирование", lambda: scan(foreground=True) == 0)
+        wait_key()
+
+    def best_from_cache() -> None:
+        ip = find_best((config.vwn_conf_get("CDN_MODE") or ""))
+        if ip:
+            run_task("Применить лучший", lambda: apply_ip(ip))
+        else:
+            console.print("  [yellow]Нет кандидатов[/]")
+        wait_key()
+
+    def add_domain() -> None:
+        d = input("  Домен: ").strip()
+        if d:
+            run_task("Добавление домена", lambda: domains_add(d))
+            wait_key()
+
+    def remove_domain() -> None:
+        doms = domains_list()
+        if not doms:
+            console.print("  [yellow]Нет доменов[/]")
+            wait_key()
+            return
+        for i, d in enumerate(doms, 1):
+            console.print(f"  {i}. {d}")
+        n = ask_index("Номер домена", len(doms))
+        if n is None:
+            return
+        run_task("Удаление домена", lambda: domains_remove(n - 1))
+        wait_key()
+
+    def edit_domains() -> None:
+        from vwn.modules.cdn import DOMAINS_FILE
+        edit_list_in_editor(DOMAINS_FILE)
+        wait_key()
+
+    def blacklist_current() -> None:
+        ip = status()["ip"]
+        if not ip:
+            console.print("  [yellow]Нет активного IP[/]")
+            wait_key()
+            return
+        run_task("Чёрный список", lambda: blacklist_add(ip))
+        best = find_best((config.vwn_conf_get("CDN_MODE") or ""), ip)
+        if best:
+            run_task("Применение нового IP", lambda: apply_ip(best))
+        else:
+            console.print("  [yellow]Нет доступных IP для замены[/]")
+        wait_key()
+
+    def blacklist_show() -> None:
+        bl = blacklist_list()
+        if not bl:
+            console.print("  [yellow]Пусто[/]")
+            wait_key()
+            return
+        for ip in bl:
+            console.print(f"  {ip}")
+        if confirm("Очистить чёрный список?"):
+            blacklist_clear()
+            console.print("  [bright_green]Очищен[/]")
+        wait_key()
+
+    def toggle_watcher() -> None:
+        if status()["watcher"]:
+            run_task("Удаление вотчера", remove_watcher)
+        else:
+            run_task("Установка вотчера", install_watcher)
+        wait_key()
+
+    def check_ip() -> None:
+        ip = input("  IP для проверки: ").strip()
+        if not ip:
+            return
+        ms = ping(ip)
+        if ms < 9999:
+            console.print(f"  [bright_green]ДОСТУПЕН[/] ({ms}ms)")
+        else:
+            console.print("  [red]Недоступен[/]")
+        wait_key()
+
+    def edit_ips() -> None:
+        from vwn.modules.cdn import IPS_FILE
+        edit_list_in_editor(IPS_FILE)
+        wait_key()
+
+    def edit_found() -> None:
+        from vwn.modules.cdn import FOUND_FILE
+        edit_list_in_editor(FOUND_FILE)
+        wait_key()
+
+    def build() -> list[tuple[str, Callable[[], object]]]:
+        return [
+            ("Выключить (основной домен)", off),
+            ("Ручной (фикс. IP/домен)", manual),
+            ("Авто — резолв доменов", auto_resolve),
+            ("Авто — сканер (кэш)", auto_scan),
+            ("Сканировать новые IP", scan_now),
+            ("Выбрать лучший из кэша", best_from_cache),
+            ("Добавить домен в список", add_domain),
+            ("Удалить домен из списка", remove_domain),
+            ("Редактировать список доменов", edit_domains),
+            ("Заблокировать текущий IP", blacklist_current),
+            ("Показать/очистить чёрный список", blacklist_show),
+            ("Установить/удалить вотчер", toggle_watcher),
+            ("Проверить IP", check_ip),
+            ("Настройки сканера", _cdn_menu_scanner_settings),
+            ("Редактировать список IP (cdn_ips.txt)", edit_ips),
+            ("Редактировать кэш сканера (cdn_found.txt)", edit_found),
+        ]
+
+    menu_loop(build, render)

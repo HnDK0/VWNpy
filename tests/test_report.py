@@ -19,6 +19,7 @@ def stack(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "NGINX_LOOPBACK_CONF", str(tmp_path / "xray.conf"))
     monkeypatch.setattr(config, "SYSTEMD_DIR", str(tmp_path / "systemd"))
     monkeypatch.setattr(xray, "_bbr_available", lambda: True)
+    monkeypatch.setattr(xray, "derive_reality_public", lambda priv: "PUB")
     for mod in ("warp", "psiphon", "tor", "relay"):
         m = __import__(f"vwn.modules.{mod}", fromlist=["x"])
         for fn in ("reapply_warp", "reapply_routing"):

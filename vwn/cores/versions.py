@@ -8,7 +8,9 @@ import io
 import json
 import os
 import platform
+import re
 import shutil
+import subprocess
 import tempfile
 from urllib.request import Request, urlopen
 
@@ -21,6 +23,23 @@ API_URL = f"https://api.github.com/repos/{MIHOMO_REPO}/releases"
 
 def current_version() -> str:
     return config.vwn_conf_get("MIHOMO_VERSION") or MIHOMO_DEFAULT_VERSION
+
+
+def _binary_version(dest: "str | None" = None) -> str:
+    """Реальная версия установленного бинаря (иначе версия из конфига)."""
+    dest = dest or config.MIHOMO_BIN
+    if os.path.isfile(dest):
+        try:
+            r = subprocess.run([dest, "-v"], capture_output=True, text=True,
+                               timeout=5, check=False)
+        except (OSError, subprocess.SubprocessError):
+            r = None
+        if r is not None:
+            text = (r.stdout or "") + (r.stderr or "")
+            match = re.search(r"\bv(\d+\.\d+\.\d+[^\s]*)", text)
+            if match:
+                return "v" + match.group(1)
+    return current_version()
 
 
 def _arch() -> str:
@@ -93,7 +112,7 @@ def install_mihomo(version: "str | None" = None, dest: "str | None" = None) -> s
     if os.path.isfile(dest):
         prev_dir = os.path.join(os.path.dirname(dest), "mihomo.prev")
         os.makedirs(prev_dir, exist_ok=True)
-        prev_version = current_version()
+        prev_version = _binary_version(dest)
         shutil.copy2(dest, os.path.join(prev_dir,
                                         os.path.basename(dest) + "." + prev_version))
     fd, tmp = tempfile.mkstemp(prefix="mihomo.", dir=os.path.dirname(dest))
@@ -124,7 +143,8 @@ def rollback_mihomo(dest: "str | None" = None) -> str:
     if not candidates:
         raise RuntimeError("mihomo.prev пуст — откатывать нечего")
     latest = max(candidates, key=os.path.getmtime)
-    version = os.path.basename(latest).split(".", 1)[1]
+    prefix = os.path.basename(dest) + "."
+    version = os.path.basename(latest)[len(prefix):]
     shutil.copy2(latest, dest)
     os.chmod(dest, 0o755)
     config.vwn_conf_set("MIHOMO_VERSION", version)

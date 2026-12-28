@@ -19,6 +19,8 @@ import time
 from pathlib import Path
 
 from vwn.core import config, shell
+from vwn.core.atomic import write_atomic
+from vwn.modules._outbound import read_cfg
 from vwn.cores.refresh import restart_active_services
 
 WGCF_BIN = "/usr/local/bin/wgcf"
@@ -70,8 +72,9 @@ def _xray_config_paths() -> list[str]:
 def _remove_outbound(method: str = "") -> None:
     tag = _tag_for_method(method) if method else ""
     for path in _xray_config_paths():
-        with open(path) as f:
-            cfg = json.load(f)
+        cfg = read_cfg(path)
+        if cfg is None:
+            continue
         if tag:
             cfg["outbounds"] = [o for o in cfg.get("outbounds", [])
                                if o.get("tag") != tag]
@@ -80,12 +83,10 @@ def _remove_outbound(method: str = "") -> None:
                                if not _is_warp_tag(o.get("tag", ""))]
         cfg["inbounds"] = [i for i in cfg.get("inbounds", [])
                           if i.get("tag") != SOCKS_TAG]
-        cfg["routing"]["rules"] = [
-            r for r in cfg.get("routing", {}).get("rules", [])
-            if not _is_warp_routing(r)
-        ]
-        with open(path, "w") as f:
-            json.dump(cfg, f, indent=2, ensure_ascii=False)
+        routing = cfg.setdefault("routing", {})
+        routing["rules"] = [r for r in routing.get("rules", [])
+                            if not _is_warp_routing(r)]
+        write_atomic(path, json.dumps(cfg, indent=2, ensure_ascii=False))
     from vwn.cores.refresh import after_xray_config_change
     after_xray_config_change()
 
@@ -93,8 +94,9 @@ def _remove_outbound(method: str = "") -> None:
 def _add_routing_rule_if_missing(tag: str, mode: str = "Global") -> None:
     from vwn.modules.tunnels import insert_before_catchall
     for path in _xray_config_paths():
-        with open(path) as f:
-            cfg = json.load(f)
+        cfg = read_cfg(path)
+        if cfg is None:
+            continue
         rules = cfg.setdefault("routing", {}).setdefault("rules", [])
         # Удаляем только warp routing rules БЕЗ inboundTag
         # (socks-warp rules с inboundTag не трогаем)
@@ -110,8 +112,7 @@ def _add_routing_rule_if_missing(tag: str, mode: str = "Global") -> None:
             domains_json = [f"domain:{d}" for d in domains]
             insert_before_catchall(rules, {"type": "field", "domain": domains_json, "outboundTag": tag})
         cfg["routing"]["rules"] = rules
-        with open(path, "w") as f:
-            json.dump(cfg, f, indent=2, ensure_ascii=False)
+        write_atomic(path, json.dumps(cfg, indent=2, ensure_ascii=False))
     from vwn.cores.refresh import after_xray_config_change
     after_xray_config_change()
 
@@ -135,7 +136,7 @@ def _install_wgcf() -> None:
     version = latest_tag.lstrip("v")
     url = (f"https://github.com/ViRb3/wgcf/releases/download/"
            f"{latest_tag}/wgcf_{version}_linux_{wgcf_arch}")
-    shell.run(["curl", "-fL", "-o", WGCF_BIN, url], timeout=60)
+    shell.run(["curl", "-fL", "-o", WGCF_BIN, url], timeout=60, check=True)
     os.chmod(WGCF_BIN, 0o755)
 
 
@@ -166,7 +167,7 @@ def _generate_keys() -> dict[str, str]:
             time.sleep(2)
         else:
             raise RuntimeError("wgcf register failed after 3 attempts")
-        shell.run([WGCF_BIN, "generate"], timeout=30)
+        shell.run([WGCF_BIN, "generate"], timeout=30, check=True)
         prof = Path(WGCF_WORKDIR) / "wgcf-profile.conf"
         if not prof.exists():
             raise RuntimeError("wgcf-profile.conf not created")
@@ -220,8 +221,9 @@ def _pick_endpoint(prefer_port: int = 2408) -> str:
 def _apply_socks_inbound(path: str, port: int = 10808, warp_tag: str = "") -> None:
     """Добавить SOCKS inbound + routing rule в конфиг Xray."""
     WARP_SOCKS_PORTS = {10808, 10809}
-    with open(path) as f:
-        cfg = json.load(f)
+    cfg = read_cfg(path)
+    if cfg is None:
+        return
     socks_inbound = {
         "listen": "127.0.0.1", "port": port,
         "protocol": "socks", "settings": {"udp": True},
@@ -236,8 +238,7 @@ def _apply_socks_inbound(path: str, port: int = 10808, warp_tag: str = "") -> No
     rules = [r for r in rules if r.get("inboundTag") != [SOCKS_TAG]]
     rules.insert(0, {"type": "field", "inboundTag": [SOCKS_TAG], "outboundTag": warp_tag})
     cfg["routing"]["rules"] = rules
-    with open(path, "w") as f:
-        json.dump(cfg, f, indent=2, ensure_ascii=False)
+    write_atomic(path, json.dumps(cfg, indent=2, ensure_ascii=False))
 
 
 def _apply_native_outbound(private_key: str, ipv4: str, endpoint: str) -> None:
@@ -253,13 +254,13 @@ def _apply_native_outbound(private_key: str, ipv4: str, endpoint: str) -> None:
     }
     paths = _xray_config_paths()
     for path in paths:
-        with open(path) as f:
-            cfg = json.load(f)
+        cfg = read_cfg(path)
+        if cfg is None:
+            continue
         cfg.setdefault("outbounds", [])
         cfg["outbounds"] = [o for o in cfg["outbounds"] if o.get("tag") != tag]
         cfg["outbounds"].append(outbound)
-        with open(path, "w") as f:
-            json.dump(cfg, f, indent=2, ensure_ascii=False)
+        write_atomic(path, json.dumps(cfg, indent=2, ensure_ascii=False))
     if paths:
         _apply_socks_inbound(paths[0], 10808, tag)
     from vwn.cores.refresh import after_xray_config_change
@@ -566,13 +567,13 @@ def _apply_amnezia_outbound() -> None:
     }
     paths = _xray_config_paths()
     for path in paths:
-        with open(path) as f:
-            cfg = json.load(f)
+        cfg = read_cfg(path)
+        if cfg is None:
+            continue
         cfg.setdefault("outbounds", [])
         cfg["outbounds"] = [o for o in cfg["outbounds"] if o.get("tag") != tag]
         cfg["outbounds"].append(outbound)
-        with open(path, "w") as f:
-            json.dump(cfg, f, indent=2, ensure_ascii=False)
+        write_atomic(path, json.dumps(cfg, indent=2, ensure_ascii=False))
     if paths:
         _apply_socks_inbound(paths[0], 10809, tag)
     from vwn.cores.refresh import after_xray_config_change
@@ -586,7 +587,7 @@ def _download_amneziawg_go() -> None:
     arch = (shell.run(["uname", "-m"], capture=True).stdout or "").strip()
     mapped = {"x86_64": "amd64", "aarch64": "arm64"}.get(arch, "amd64")
     url = AWG_GO_URL.format(arch=mapped)
-    shell.run(["curl", "-fL", "-o", AWG_GO_BIN, url], timeout=60)
+    shell.run(["curl", "-fL", "-o", AWG_GO_BIN, url], timeout=60, check=True)
     os.chmod(AWG_GO_BIN, 0o755)
 
 
@@ -695,13 +696,13 @@ def _apply_warp_svc_outbound() -> None:
         "streamSettings": {"sockopt": {"dialerProxy": "socks5://127.0.0.1:40000"}},
     }
     for path in _xray_config_paths():
-        with open(path) as f:
-            cfg = json.load(f)
+        cfg = read_cfg(path)
+        if cfg is None:
+            continue
         cfg.setdefault("outbounds", [])
         cfg["outbounds"] = [o for o in cfg["outbounds"] if o.get("tag") != tag]
         cfg["outbounds"].append(outbound)
-        with open(path, "w") as f:
-            json.dump(cfg, f, indent=2, ensure_ascii=False)
+        write_atomic(path, json.dumps(cfg, indent=2, ensure_ascii=False))
     from vwn.cores.refresh import after_xray_config_change
     after_xray_config_change()
 
@@ -851,8 +852,7 @@ def reapply_warp() -> None:
     elif method == "warp-svc":
         _apply_warp_svc_outbound()
     mode = config.vwn_conf_get("WARP_TUNNEL_MODE") or ""
-    if mode and _check_tunnel_alive(method):
-        _add_routing_rule_if_missing(tag, mode)
+    _add_routing_rule_if_missing(tag, mode)
 
 
 def _load_saved_keys() -> dict[str, str]:

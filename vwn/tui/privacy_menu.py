@@ -1,26 +1,40 @@
 """Подменю приватности."""
 
+from collections.abc import Callable
+
 from vwn.core.color import console
-from vwn.tui.helpers import run_task, wait_key
+from vwn.tui.helpers import confirm, menu_loop, run_task, wait_key
 
 
 def manage_privacy() -> None:
     from vwn.modules.privacy import status, enable, disable, shred
-    while True:
+
+    def render() -> None:
         s = status()
-        console.print(f"\n[bold]Приватность[/]")
+        console.print("\n[bold]Приватность[/]")
         console.print(f"  Режим: {'[bright_green]ВКЛ[/]' if s['enabled'] else '[red]ВЫКЛ[/]'} (компонентов: {s['score']}/4)")
-        console.print("  1. Включить (откл. логи, tmpfs, shred)")
-        console.print("  2. Выключить (восстановить логи)")
-        console.print("  3. Уничтожить логи сейчас")
-        console.print("  0. Назад")
-        val = input("> ").strip()
-        if val == "0":
-            break
-        elif val == "1":
-            run_task("Включение приватности", enable)
-        elif val == "2":
-            run_task("Выключение приватности", disable)
-        elif val == "3":
-            run_task("Уничтожение логов", shred)
+
+    def enable_action() -> None:
+        if not confirm("Включить приватность? Логи будут уничтожены"):
+            return
+        run_task("Включение приватности", enable)
         wait_key()
+
+    def disable_action() -> None:
+        run_task("Выключение приватности", disable)
+        wait_key()
+
+    def shred_action() -> None:
+        if not confirm("Уничтожить логи сейчас?"):
+            return
+        run_task("Уничтожение логов", shred)
+        wait_key()
+
+    def build() -> list[tuple[str, Callable[[], object]]]:
+        return [
+            ("Включить (откл. логи, tmpfs, shred)", enable_action),
+            ("Выключить (восстановить логи)", disable_action),
+            ("Уничтожить логи сейчас", shred_action),
+        ]
+
+    menu_loop(build, render)

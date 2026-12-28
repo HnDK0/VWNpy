@@ -2,6 +2,7 @@
 
 import os
 import re
+import shutil
 import time
 
 from vwn.core import config, shell
@@ -54,14 +55,14 @@ def fail2ban_install() -> None:
         return
     shell.run(["apt-get", "install", "-y", "fail2ban"], timeout=60, check=False)
     os.makedirs(os.path.dirname(_F2B_JAIL_LOCAL), exist_ok=True)
-    with open(_F2B_JAIL_LOCAL, "w") as f:
-        f.write(_F2B_CONFIG)
+    _append_if_missing(_F2B_JAIL_LOCAL, _F2B_CONFIG)
     shell.run(["systemctl", "enable", "--now", "fail2ban"], check=False)
     time.sleep(2)
 
 
-def fail2ban_status() -> dict:
-    active = shell.service_active("fail2ban")
+def fail2ban_status(active: "bool | None" = None) -> dict:
+    if active is None:
+        active = shell.service_active("fail2ban")
     jailed = 0
     if active:
         r = shell.run(["fail2ban-client", "status", "sshd"],
@@ -84,18 +85,18 @@ def fail2ban_stop() -> None:
 # ── UFW ────────────────────────────────────────────────────────────
 
 def ufw_installed() -> bool:
-    return shell.run(["which", "ufw"], capture=True, check=False).returncode == 0
+    return shutil.which("ufw") is not None
 
 
 def ufw_status() -> dict:
     if not ufw_installed():
         return {"active": False, "installed": False, "rules": []}
-    active = shell.run(["ufw", "status"], capture=True, check=False)
-    is_active = "Status: active" in (active.stdout or "")
-    rules = []
     r = shell.run(["ufw", "status", "numbered"], capture=True, check=False)
+    text = r.stdout or ""
+    is_active = "Status: active" in text
+    rules = []
     if r.returncode == 0:
-        for line in (r.stdout or "").splitlines():
+        for line in text.splitlines():
             line = line.strip()
             if line and (line[0].isdigit() or line[0] == "["):
                 rules.append(line)
@@ -123,6 +124,14 @@ def _sshd_config_path() -> str:
     return "/etc/ssh/sshd_config"
 
 
+def _sshd_dropin_path() -> str:
+    return "/etc/ssh/sshd_config.d/00-vwn.conf"
+
+
+def _run_ok(r) -> bool:
+    return r is not None and getattr(r, "returncode", 1) == 0
+
+
 def _parse_ssh_port() -> int:
     """Прочитать текущий порт SSH из sshd_config."""
     path = _sshd_config_path()
@@ -142,84 +151,178 @@ def _parse_ssh_port() -> int:
 # используем /proc/net/tcp как fallback. Если и его нет — ошибка.
 def _port_in_use(port: int) -> bool:
     r = shell.run(["ss", "-tlnp"], capture=True, check=False)
-    if r.returncode == 0:
+    if _run_ok(r):
+        ports = set()
         for line in (r.stdout or "").splitlines():
-            if f":{port}" in line and "LISTEN" in line:
-                return True
-    # fallback: /proc/net/tcp
-    try:
-        with open("/proc/net/tcp") as f:
-            for line in f:
-                parts = line.strip().split()
-                if len(parts) >= 3:
-                    local = parts[1]
-                    if ":" not in local:
-                        continue
-                    hex_port = local.split(":")[1]
-                    try:
-                        if int(hex_port, 16) == port:
-                            return True
-                    except ValueError:
-                        continue
-    except OSError:
-        pass
+            parts = line.split()
+            if len(parts) < 4 or parts[0] != "LISTEN":
+                continue
+            local = parts[3]
+            if ":" in local:
+                ports.add(local.rsplit(":", 1)[1])
+        if str(port) in ports:
+            return True
+        return False
+    # fallback: /proc/net/tcp{,6} (только LISTEN, state 0A)
+    for proc in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(proc) as f:
+                next(f, None)
+                for line in f:
+                    parts = line.strip().split()
+                    if len(parts) >= 4 and parts[3] == "0A":
+                        local = parts[1]
+                        if ":" not in local:
+                            continue
+                        hex_port = local.rsplit(":", 1)[1]
+                        try:
+                            if int(hex_port, 16) == port:
+                                return True
+                        except ValueError:
+                            continue
+        except OSError:
+            continue
     return False
 
 
-def _sshd_set(key: str, value: str) -> None:
+def _ensure_sshd_include() -> None:
+    """Добавить Include sshd_config.d, если основной конфиг его не подключает."""
     path = _sshd_config_path()
-    with open(path) as f:
+    if not os.path.isfile(path):
+        return
+    with open(path, encoding="utf-8") as f:
         content = f.read()
-    pattern = rf"^\s*#?\s*{re.escape(key)}\s+.+"
-    replacement = f"{key} {value}"
-    if re.search(pattern, content, re.M):
-        content = re.sub(pattern, replacement, content, flags=re.M)
-    else:
-        content = content.rstrip() + f"\n{replacement}\n"
-    with open(path, "w") as f:
-        f.write(content)
+    if re.search(r"(?im)^\s*Include\s+\S*sshd_config\.d", content):
+        return
+    new = "Include /etc/ssh/sshd_config.d/*.conf\n" + content
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(new)
+
+
+def _sshd_set(key: str, value: str) -> None:
+    """Записать параметр в высокоприоритетный drop-in 00-vwn.conf."""
+    path = _sshd_dropin_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    lines: list[str] = []
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    out: list[str] = []
+    found = False
+    for line in lines:
+        if re.match(rf"^\s*{re.escape(key)}\s+", line, re.I):
+            if not found:
+                out.append(f"{key} {value}")
+                found = True
+            continue
+        out.append(line)
+    if not found:
+        out.append(f"{key} {value}")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(out) + "\n")
 
 
 def ssh_disable_password_auth() -> None:
-    _sshd_set("PasswordAuthentication", "no")
-    _sshd_set("ChallengeResponseAuthentication", "no")
-    _sshd_set("PermitRootLogin", "prohibit-password")
+    dropin = _sshd_dropin_path()
+    main = _sshd_config_path()
+    old_dropin = None
+    if os.path.isfile(dropin):
+        with open(dropin, encoding="utf-8") as f:
+            old_dropin = f.read()
+    old_main = None
+    if os.path.isfile(main):
+        with open(main, encoding="utf-8") as f:
+            old_main = f.read()
+
+    def _restore() -> None:
+        if old_dropin is None:
+            if os.path.isfile(dropin):
+                os.remove(dropin)
+        else:
+            os.makedirs(os.path.dirname(dropin), exist_ok=True)
+            with open(dropin, "w", encoding="utf-8") as f:
+                f.write(old_dropin)
+        if old_main is not None:
+            with open(main, "w", encoding="utf-8") as f:
+                f.write(old_main)
+
+    try:
+        _ensure_sshd_include()
+        _sshd_set("PasswordAuthentication", "no")
+        _sshd_set("ChallengeResponseAuthentication", "no")
+        _sshd_set("PermitRootLogin", "prohibit-password")
+        v = shell.run(["sshd", "-t"], capture=True, check=False)
+    except Exception:
+        _restore()
+        raise
+    if not _run_ok(v):
+        _restore()
+        detail = ((getattr(v, "stderr", None) or getattr(v, "stdout", None)
+                   or "").strip() or "sshd -t failed")
+        raise RuntimeError(f"sshd -t failed: {detail}")
     for svc in ("sshd", "ssh"):
-        if shell.run(["systemctl", "restart", svc], check=False).returncode == 0:
+        if _run_ok(shell.run(["systemctl", "restart", svc], check=False)):
             return
 
 
-def ssh_password_auth_status() -> dict:
-    path = _sshd_config_path()
+def _ssh_parse_main() -> dict:
+    # sshd применяет первое встреченное значение; drop-in 00-vwn.conf
+    # (если подключён) имеет приоритет над основной строкой.
     pw = True
-    root = True
-    try:
-        with open(path) as f:
-            for line in f:
-                line = line.strip()
-                if line.startswith("#"):
-                    continue
-                m = re.match(r"PasswordAuthentication\s+(\S+)", line)
-                if m:
-                    pw = m.group(1).lower() == "yes"
-                m = re.match(r"PermitRootLogin\s+(\S+)", line)
-                if m:
-                    root = m.group(1).lower() == "yes"
-    except OSError:
-        pass
+    root = False
+    seen_pw = seen_root = False
+    for path in (_sshd_dropin_path(), _sshd_config_path()):
+        try:
+            with open(path) as f:
+                in_match = False
+                for line in f:
+                    line = line.strip()
+                    if line.startswith("#") or not line:
+                        continue
+                    if re.match(r"(?i)^Match\b", line):
+                        in_match = True
+                    if in_match:
+                        continue
+                    m = re.match(r"(?i)PasswordAuthentication\s+(\S+)", line)
+                    if m and not seen_pw:
+                        pw = m.group(1).lower() == "yes"
+                        seen_pw = True
+                    m = re.match(r"(?i)PermitRootLogin\s+(\S+)", line)
+                    if m and not seen_root:
+                        root = m.group(1).lower() == "yes"
+                        seen_root = True
+        except OSError:
+            continue
     return {"password_auth": pw, "root_password_login": root}
+
+
+def ssh_password_auth_status() -> dict:
+    r = shell.run(["sshd", "-T"], capture=True, check=False)
+    if _run_ok(r) and (r.stdout or "").strip():
+        pw = True
+        root = False
+        for line in r.stdout.splitlines():
+            parts = line.strip().split(None, 1)
+            if len(parts) != 2:
+                continue
+            key, val = parts[0].lower(), parts[1].strip().lower()
+            if key == "passwordauthentication":
+                pw = val == "yes"
+            elif key == "permitrootlogin":
+                root = val == "yes"
+        return {"password_auth": pw, "root_password_login": root}
+    return _ssh_parse_main()
 
 
 def change_ssh_port(new_port: int) -> None:
     """Сменить SSH порт с rollback при ошибке."""
     if new_port < 1 or new_port > 65535:
         raise ValueError(f"Port out of range: {new_port}")
-    if _port_in_use(new_port):
-        raise RuntimeError(f"Port {new_port} already in use")
-
     old_port = _parse_ssh_port()
     if new_port == old_port:
         return
+    if _port_in_use(new_port):
+        raise RuntimeError(f"Port {new_port} already in use")
 
     path = _sshd_config_path()
     ufw_allow(new_port, "tcp", "SSH")
@@ -228,11 +331,14 @@ def change_ssh_port(new_port: int) -> None:
     with open(path) as f:
         old_content = f.read()
 
-    if re.search(r"^#?\s*Port\s+\d+", old_content, re.M):
-        new_content = re.sub(r"^#?\s*Port\s+\d+", f"Port {new_port}",
-                             old_content, flags=re.M)
+    match = re.search(r"(?im)^\s*Match\s+", old_content)
+    head = old_content[:match.start()] if match else old_content
+    tail = old_content[match.start():] if match else ""
+    if re.search(r"(?im)^#?\s*Port\s+\d+", head):
+        head = re.sub(r"(?im)^#?\s*Port\s+\d+", f"Port {new_port}", head)
     else:
-        new_content = old_content.rstrip() + f"\nPort {new_port}\n"
+        head = head.rstrip() + f"\nPort {new_port}\n"
+    new_content = head + tail
 
     with open(path, "w") as f:
         f.write(new_content)
@@ -245,13 +351,16 @@ def change_ssh_port(new_port: int) -> None:
 
     # валидация конфига перед рестартом
     v = shell.run(["sshd", "-t"], capture=True, check=False)
-    if v.returncode != 0:
+    if not _run_ok(v):
         with open(path, "w") as f:
             f.write(old_content)
+        ufw_deny(new_port, "tcp")
         if socket_was_active:
             shell.run(["systemctl", "enable", "--now", "ssh.socket"], check=False)
             shell.run(["systemctl", "daemon-reload"], check=False)
-        raise RuntimeError(f"sshd -t failed: {v.stderr.strip()}")
+        detail = ((getattr(v, "stderr", None) or getattr(v, "stdout", None)
+                   or "").strip() or "sshd -t failed")
+        raise RuntimeError(f"sshd -t failed: {detail}")
 
     def _rollback(svc: str) -> None:
         with open(path, "w") as f:
@@ -264,20 +373,19 @@ def change_ssh_port(new_port: int) -> None:
 
     # restart и проверка
     for svc in ("sshd", "ssh"):
-        if shell.run(["systemctl", "restart", svc], check=False).returncode == 0:
+        if _run_ok(shell.run(["systemctl", "restart", svc], check=False)):
             time.sleep(2)
             if shell.service_active(svc):
                 # проверить что sshd реально слушает на новом порту через sshd -T
                 eff = shell.run(["sshd", "-T"], capture=True, check=False)
                 eff_ports = set()
-                if eff.returncode == 0:
+                if _run_ok(eff):
                     for ln in (eff.stdout or "").splitlines():
                         if ln.lower().startswith("port "):
                             eff_ports.add(ln.split()[1])
                 if str(new_port) in eff_ports and str(old_port) not in eff_ports:
-                    # убрать старый порт из UFW если он был 22
-                    if old_port == 22:
-                        ufw_deny(old_port, "tcp")
+                    # старый порт больше не нужен
+                    ufw_deny(old_port, "tcp")
                     return
                 _rollback(svc)
                 raise RuntimeError(
@@ -354,11 +462,13 @@ def webjail_disable() -> None:
     shell.run(["systemctl", "restart", "fail2ban"], check=False)
 
 
-def webjail_status() -> dict:
-    if not shell.service_active("fail2ban"):
+def webjail_status(active: "bool | None" = None) -> dict:
+    if active is None:
+        active = shell.service_active("fail2ban")
+    if not active:
         return {"enabled": False, "banned": 0}
     from vwn.modules import privacy
-    if privacy.status()["enabled"]:
+    if privacy.flag_enabled():
         return {"enabled": False, "banned": 0}
     import subprocess as _sp
     r = shell.run(["fail2ban-client", "status", "nginx-probe"],

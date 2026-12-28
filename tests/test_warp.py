@@ -82,6 +82,21 @@ def test_add_routing_preserves_socks_warp(monkeypatch, tmp_path):
     assert socks_rules[0]["outboundTag"] == "warp-native"
 
 
+def test_remove_outbound_without_routing(monkeypatch, tmp_path):
+    from vwn.cores import refresh
+    monkeypatch.setattr(config, "XRAY_DIR", str(tmp_path))
+    monkeypatch.setattr(refresh, "after_xray_config_change", lambda: None)
+    cfg = {"outbounds": [{"tag": "warp-native", "protocol": "wireguard"}]}
+    p = tmp_path / "grpc.json"
+    p.write_text(json.dumps(cfg), encoding="utf-8")
+
+    warp._remove_outbound("native")
+
+    result = json.loads(p.read_text(encoding="utf-8"))
+    assert result["outbounds"] == []
+    assert result["routing"]["rules"] == []
+
+
 def test_add_routing_correct_position(monkeypatch, tmp_path):
     """Global rule должен быть перед catch-all, после dns/block."""
     monkeypatch.setattr(config, "XRAY_DIR", str(tmp_path))

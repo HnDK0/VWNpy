@@ -123,3 +123,31 @@ def test_flow_alive_returns_without_prompt(monkeypatch):
     monkeypatch.setattr(builtins, "input", _no_input)
     assert helpers.ensure_working_country("Tor", [("DE", "Germany")], 40003,
                                           lambda c: None, "DE") == "DE"
+
+
+def test_probe_once_closes_stdout_on_timeout(monkeypatch):
+    import io
+
+    class _Out(io.StringIO):
+        closed_flag = False
+        def close(self):
+            self.closed_flag = True
+            super().close()
+
+    class P:
+        def __init__(self):
+            self.stdout = _Out("")
+            self.returncode = None
+        def poll(self):
+            return None
+        def kill(self):
+            pass
+        def wait(self):
+            pass
+
+    p = P()
+    monkeypatch.setattr(tp.subprocess, "Popen", lambda *a, **k: p)
+    times = iter([0.0, 100.0])
+    monkeypatch.setattr(tp.time, "monotonic", lambda: next(times, 100.0))
+    assert tp.probe_once(1, timeout=1) is None
+    assert p.stdout.closed_flag

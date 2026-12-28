@@ -310,6 +310,8 @@ def test_write_sub_yaml_creates_file(tmp_path):
 def test_sub_yaml_filename_matches_nginx_regex():
     name = f"{sub.safe_label('Hello World')}_{sub.generate_token()}.yaml"
     assert re.fullmatch(r"/sub/[A-Za-z0-9_-]+_[A-Za-z0-9]+\.yaml", "/sub/" + name)
+    # legacy label с пустым префиксом тоже отдаётся nginx
+    assert re.fullmatch(r"/sub/[A-Za-z0-9_-]*_[A-Za-z0-9]+\.yaml", "/sub/_tok.yaml")
 
 
 def test_html_ws_host_has_no_fragment(conf, tmp_path):
@@ -350,3 +352,105 @@ def test_rebuild_all_sub_files_refreshes_ip_and_flag(conf, tmp_path, monkeypatch
     assert config.vwn_conf_get("SERVER_IP") == "2.2.2.2"
     assert users.get_cached_flag() == "flag:2.2.2.2"
     users._VWN_FLAG_CACHE = None
+
+
+def test_rebuild_computes_suffix_flag_and_top_ips_once_no_http(conf, tmp_path, monkeypatch):
+    import urllib.request
+    from vwn.modules import cdn, users as users_mod
+
+    users_file = tmp_path / "users.conf"
+    users_file.write_text(
+        "".join(f"uuid-{i}|user{i}|tok{i}\n" for i in range(1, 4)),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(users_mod, "USERS_FILE", str(users_file))
+    (tmp_path / "connect_host").write_text("1.1.1.1", encoding="utf-8")
+    config.vwn_conf_set("CDN_TOP_COUNT", "2")
+    found = tmp_path / "cdn_found.txt"
+    found.write_text("2.2.2.2 10 US\n", encoding="utf-8")
+    monkeypatch.setattr(cdn, "FOUND_FILE", str(found))
+    monkeypatch.setattr(cdn, "BLACKLIST_FILE", str(tmp_path / "blacklist.txt"))
+
+    counters = {"suffix": 0, "flag": 0, "top_ips": 0, "read_lines": 0}
+    monkeypatch.setattr(users_mod, "get_active_modes_suffix",
+                        lambda: counters.__setitem__("suffix", counters["suffix"] + 1) or " M")
+    monkeypatch.setattr(users_mod, "get_cached_flag",
+                        lambda *a, **k: counters.__setitem__("flag", counters["flag"] + 1) or "FL")
+    monkeypatch.setattr(cdn, "top_ips",
+                        lambda current, count=None, files=None: (
+                            counters.__setitem__("top_ips", counters["top_ips"] + 1)
+                            or ["1.1.1.1", "2.2.2.2"]))
+    orig_read_lines = cdn._read_lines
+
+    def read_lines(path):
+        counters["read_lines"] += 1
+        return orig_read_lines(path)
+
+    monkeypatch.setattr(cdn, "_read_lines", read_lines)
+    monkeypatch.setattr(
+        urllib.request, "urlopen",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("HTTP в горячем пути")),
+    )
+
+    count = sub.rebuild_all_sub_files(output_dir=str(tmp_path / "sub"))
+    assert count == 3
+    assert counters["suffix"] == 1
+    assert counters["flag"] == 1
+    assert counters["top_ips"] == 1
+    assert counters["read_lines"] == 2
+    assert (tmp_path / "sub" / "user1_tok1.txt").exists()
+    assert (tmp_path / "sub" / "user3_tok3.yaml").exists()
+
+
+# ── P3-1: YAML-квотирование и IPv6 ─────────────────────────────────
+
+def test_yaml_str_quotes_non_safe_and_reserved():
+    assert sub._yaml_str("123456") == '"123456"'
+    assert sub._yaml_str("1.2.3.4") == '"1.2.3.4"'
+    assert sub._yaml_str("2001:db8::1") == '"2001:db8::1"'
+    assert sub._yaml_str("svc-1_A") == "svc-1_A"
+    assert sub._yaml_str("yes") == '"yes"'
+    assert sub._yaml_str(15) == "15"
+    assert sub._yaml_str(True) == "true"
+
+
+def test_generate_mihomo_yaml_quotes_server():
+    proxies = [{
+        "name": "srv", "type": "vless", "server": "1.2.3.4", "port": 443,
+        "uuid": "u", "udp": True, "tls": True, "servername": "example.com",
+        "client-fingerprint": "chrome",
+    }]
+    y = sub.generate_mihomo_yaml(proxies)
+    assert 'server: "1.2.3.4"' in y
+
+
+def test_ipv6_host_bracketed_in_links():
+    r = sub.generate_reality_url("u", "2001:db8::1", 443, "sid", "example.com", "pbk", "n")
+    assert r.startswith("vless://u@[2001:db8::1]:443")
+    g = sub.generate_grpc_url("u", "2001:db8::1", 443, "svc", "example.com", "n")
+    assert g.startswith("vless://u@[2001:db8::1]:443")
+    x = sub.generate_xhttp_url("u", "2001:db8::1", 443, "/x", "example.com", "n")
+    assert x.startswith("vless://u@[2001:db8::1]:443")
+    w = sub.generate_ws_url("u", "2001:db8::1", 443, "/ws", "example.com", "n")
+    assert w.startswith("vless://u@[2001:db8::1]:443")
+
+
+def test_html_ipv6_host_display(tmp_path):
+    tpl = tmp_path / "user_page.html"
+    tpl.write_text("{{CONFIGS_HTML}}", encoding="utf-8")
+    out = tmp_path / "out.html"
+    url = sub.generate_reality_url("u", "2001:db8::1", 443, "sid",
+                                   "example.com", "pbk", "n")
+    sub.build_user_html_page(
+        str(tpl), str(out), "u", "user",
+        "https://example.com/sub/user_t.txt", [url],
+        domain="example.com", server_ip="2001:db8::1",
+    )
+    html = out.read_text(encoding="utf-8")
+    assert "[2001:db8::1]" in html
+
+
+def test_write_sub_map_allows_empty_label(tmp_path):
+    path = sub.write_sub_map(str(tmp_path))
+    content = open(path).read()
+    assert "[A-Za-z0-9_-]*)_" in content

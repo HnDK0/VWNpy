@@ -159,9 +159,9 @@ def test_sub_multiple_cdn_hosts(conf, tmp_path):
     yaml_text = (tmp_path / "user1_TOKEN1.yaml").read_text(encoding="utf-8")
     assert ' #2 2.2.2.2"' in yaml_text
     assert ' #3 3.3.3.3"' in yaml_text
-    assert yaml_text.count("server: 1.1.1.1") == 3   # gRPC + XHTTP-CDN + WS
-    assert yaml_text.count("server: 2.2.2.2") == 2   # XHTTP-CDN + WS
-    assert yaml_text.count("server: 3.3.3.3") == 2
+    assert yaml_text.count('server: "1.1.1.1"') == 3   # gRPC + XHTTP-CDN + WS
+    assert yaml_text.count('server: "2.2.2.2"') == 2   # XHTTP-CDN + WS
+    assert yaml_text.count('server: "3.3.3.3"') == 2
     names = [l.strip().removeprefix("- name: ")
              for l in yaml_text.splitlines() if l.strip().startswith("- name: ")]
     assert len(names) == 9 and len(set(names)) == len(names)
@@ -295,3 +295,112 @@ def test_menu_top_count_accepts_range(monkeypatch, value):
     monkeypatch.setattr(builtins, "input", lambda *a: next(it))
     cdn_menu._cdn_menu_scanner_settings()
     assert saved == [("CDN_TOP_COUNT", value)]
+
+
+# ── P2-4: scan_status read-only, _try_lock error handling, scan workers ──
+
+def test_scan_status_readonly_no_file(tmp_path, monkeypatch):
+    from vwn.modules import cdn
+    lock = tmp_path / ".vwn-cdn-scan.lock"
+    monkeypatch.setattr(cdn, "SCAN_LOCK", str(lock))
+    assert cdn.scan_status() == {"running": False}
+    assert not lock.exists()
+
+
+def test_scan_status_checks_pid(tmp_path, monkeypatch):
+    import os
+    from vwn.modules import cdn
+    lock = tmp_path / ".vwn-cdn-scan.lock"
+    monkeypatch.setattr(cdn, "SCAN_LOCK", str(lock))
+    lock.write_text(str(os.getpid()))
+    assert cdn.scan_status() == {"running": True}
+    lock.write_text("999999")
+    assert cdn.scan_status() == {"running": False}
+    lock.write_text("garbage")
+    assert cdn.scan_status() == {"running": False}
+
+
+def test_try_lock_swallows_permission_error(tmp_path, monkeypatch):
+    from vwn.modules import cdn
+    def raise_perm(*a, **k):
+        raise PermissionError("denied")
+    monkeypatch.setattr(cdn.os, "open", raise_perm)
+    assert cdn._try_lock(str(tmp_path / "lock")) is False
+
+
+def test_scan_and_save_logs_worker_exception(monkeypatch, caplog):
+    from vwn.modules import cdn
+    monkeypatch.setattr(cdn, "_generate_sample", lambda count: ["1.1.1.1"])
+    def boom(*a, **k):
+        raise RuntimeError("boom")
+    monkeypatch.setattr(cdn, "ping_with_country", boom)
+    with caplog.at_level("WARNING"):
+        assert cdn._scan_and_save(1, workers=1) == []
+    assert "CDN scan worker failed" in caplog.text
+
+
+# ── P2-10: арифметическая выборка IP и один curl на IP ─────────────
+
+def test_random_ip_from_cidr_in_range_without_hosts_enumeration(monkeypatch):
+    import ipaddress
+    from vwn.modules import cdn
+
+    def no_hosts(self):
+        raise AssertionError("list(net.hosts()) не должен вызываться")
+
+    monkeypatch.setattr(ipaddress.IPv4Network, "hosts", no_hosts)
+    net = ipaddress.IPv4Network("203.0.113.0/29")
+    for _ in range(100):
+        ip = ipaddress.IPv4Address(cdn._random_ip_from_cidr("203.0.113.0/29"))
+        assert net.network_address < ip < net.broadcast_address
+
+
+def test_random_ip_from_cidr_31_and_32(monkeypatch):
+    from vwn.modules import cdn
+
+    monkeypatch.setattr(cdn.secrets, "randbelow", lambda n: 0)
+    assert cdn._random_ip_from_cidr("192.0.2.0/31") == "192.0.2.0"
+    assert cdn._random_ip_from_cidr("192.0.2.1/32") == "192.0.2.1"
+    monkeypatch.setattr(cdn.secrets, "randbelow", lambda n: 0 if n == 1 else 1)
+    assert cdn._random_ip_from_cidr("192.0.2.0/31") == "192.0.2.1"
+    assert cdn._random_ip_from_cidr("192.0.2.1/32") == "192.0.2.1"
+
+
+def test_check_ip_uses_single_curl(monkeypatch):
+    from vwn.modules import cdn
+    calls = []
+
+    class R:
+        returncode = 0
+        stdout = "fl=123\nh=cloudflare.com\nip=1.2.3.4\n\n200 0.025"
+        stderr = ""
+
+    monkeypatch.setattr(cdn.shell, "run",
+                        lambda cmd, *a, **k: calls.append(list(cmd)) or R())
+    hc, ms, ok = cdn.check_ip("1.2.3.4", timeout=3)
+    assert len(calls) == 1
+    assert calls[0][0] == "curl"
+    assert hc == "200"
+    assert ms == 25.0
+    assert ok is True
+
+
+def test_check_ip_handles_empty_and_wrong_body(monkeypatch):
+    from vwn.modules import cdn
+
+    class R:
+        returncode = 28
+        stdout = ""
+        stderr = "timeout"
+
+    monkeypatch.setattr(cdn.shell, "run", lambda *a, **k: R())
+    assert cdn.check_ip("1.2.3.4") == ("000", 9999, False)
+
+    class R2:
+        returncode = 0
+        stdout = "h=other.example\n\n200 0.010"
+        stderr = ""
+
+    monkeypatch.setattr(cdn.shell, "run", lambda *a, **k: R2())
+    hc, ms, ok = cdn.check_ip("1.2.3.4")
+    assert hc == "200" and ms == 10.0 and ok is False

@@ -2,9 +2,10 @@
 
 import datetime
 import os
-import shutil
+import re
+import shlex
 import subprocess
-import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 from vwn.core import config, shell
@@ -16,38 +17,62 @@ def b(success: bool, text: str = "") -> str:
     return f"{mark} {text}"
 
 
-def service_status(svc: str) -> str:
-    active = shell.service_active(svc)
-    return b(active, svc.replace(".service", ""))
+def core_unit(suffix: str) -> str:
+    """Юнит активного ядра по суффиксу: reality/grpc/xhttp/ws."""
+    from vwn.cores import registry
+    try:
+        services = registry.get_core().services
+    except Exception:  # меню не должно падать из-за реестра ядер
+        return f"xray-{suffix}"
+    for svc in services:
+        if svc.endswith(f"-{suffix}"):
+            return svc
+    return f"xray-{suffix}"
+
+
+_CERT_CACHE: "tuple[tuple, str] | None" = None
 
 
 def cert_days() -> str:
+    global _CERT_CACHE
     cert = os.path.join(config.CERT_DIR, "cert.pem")
-    if not os.path.exists(cert):
+    try:
+        st = os.stat(cert)
+    except OSError:
         return "[red]MISSING[/]"
+    key = (cert, st.st_ino, st.st_mtime_ns, st.st_size)
+    if _CERT_CACHE is not None and _CERT_CACHE[0] == key:
+        return _CERT_CACHE[1]
     try:
         r = subprocess.run(["openssl", "x509", "-in", cert, "-noout",
                             "-enddate"], capture_output=True, text=True, timeout=3)
         if r.returncode != 0:
-            return "[red]ERR[/]"
-        end_date = r.stdout.strip().replace("notAfter=", "")
-        expire = datetime.datetime.strptime(end_date, "%b %d %H:%M:%S %Y %Z")
-        days = (expire - datetime.datetime.now()).days
-        if days <= 0:
-            return f"[red]EXPIRED ({-days}d ago)[/]"
-        if days < 15:
-            return f"[red]{days}d[/]"
-        return f"[bright_green]OK ({days}d)[/]"
-    except Exception:
-        return "[yellow]?[/]"
+            result = "[red]ERR[/]"
+        else:
+            end_date = r.stdout.strip().replace("notAfter=", "")
+            # notAfter всегда в GMT/UTC.
+            expire = datetime.datetime.strptime(
+                end_date, "%b %d %H:%M:%S %Y %Z"
+            ).replace(tzinfo=datetime.timezone.utc)
+            days = (expire - datetime.datetime.now(datetime.timezone.utc)).days
+            if days < 0:
+                result = f"[red]EXPIRED ({-days}d ago)[/]"
+            elif days < 15:
+                result = f"[red]{days}d[/]"
+            else:
+                result = f"[bright_green]OK ({days}d)[/]"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        result = "[yellow]?[/]"
+    _CERT_CACHE = (key, result)
+    return result
 
 
 def sub_status() -> str:
-    sub_dir = "/usr/local/etc/xray/sub"
-    if not os.path.isdir(sub_dir):
+    from vwn.modules.sub import SUB_DIR
+    if not os.path.isdir(SUB_DIR):
         return "[red]НЕТ ПОДП[/]"
-    bases = {os.path.splitext(f)[0] for f in os.listdir(sub_dir)
-             if f.endswith(".txt") or f.endswith(".yaml")}
+    bases = {os.path.splitext(f)[0] for f in os.listdir(SUB_DIR)
+             if f.endswith((".txt", ".yaml"))}
     return f"[bright_green]{len(bases)} подп[/]" if bases else "[yellow]0 подп[/]"
 
 
@@ -55,67 +80,112 @@ def onoff(active: bool) -> str:
     return "[bright_green]ON[/]" if active else "[red]OFF[/]"
 
 
-def ask_list(title: str, choices: list[str]) -> str:
-    console.print(f"\n[bold]{title}[/]")
-    for i, c in enumerate(choices):
-        console.print(f"  {i}. {c}")
-    while True:
-        try:
-            val = input("> ").strip()
-            idx = int(val)
-            if 0 <= idx < len(choices):
-                return choices[idx]
-        except (ValueError, IndexError):
-            pass
-        console.print("[red]Invalid choice[/]")
+def confirm(text: str) -> bool:
+    """Единое подтверждение (y/N): да только на y/yes."""
+    try:
+        return input(f"  {text} (y/N): ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
 
 
 def wait_key() -> None:
     input("\nНажмите Enter для продолжения...")
 
 
-def run_task(title: str, fn) -> None:
+def menu_loop(build: Callable[[], list[tuple[str, Callable[[], object]]]],
+              render: Callable[[], object] | None = None) -> None:
+    """Единый цикл подменю: build() -> [(label, action)], 0 — назад.
+
+    render() печатает текущий статус перед списком. Неверный (в т.ч. пустой)
+    ввод: сообщение и пауза, меню остаётся.
+    """
+    while True:
+        if render is not None:
+            render()
+        items = build()
+        for i, (label, _) in enumerate(items, 1):
+            console.print(f"  {i}. {label}")
+        console.print("  0. Назад")
+        val = input("> ").strip()
+        if val == "0":
+            return
+        if not val.isdigit() or not (1 <= int(val) <= len(items)):
+            console.print("  [red]Неверный пункт[/]")
+            wait_key()
+            continue
+        items[int(val) - 1][1]()
+
+
+def ask_list(title: str, choices: list[str]) -> "str | None":
+    """Выбор из списка: нумерация с 1, 0 — отмена (None)."""
+    console.print(f"\n[bold]{title}[/]")
+    for i, c in enumerate(choices, 1):
+        console.print(f"  {i}. {c}")
+    console.print("  0. Отмена")
+    while True:
+        val = input("> ").strip()
+        if val == "0":
+            return None
+        if val.isdigit() and 1 <= int(val) <= len(choices):
+            return choices[int(val) - 1]
+        console.print("  [red]Неверный пункт[/]")
+
+
+def ask_index(title: str, count: int) -> "int | None":
+    """Номер из 1..count; 0 — отмена (None), неверный ввод переспрашивается."""
+    while True:
+        val = input(f"  {title} (1-{count}, 0 — отмена): ").strip()
+        if val == "0":
+            return None
+        if val.isdigit() and 1 <= int(val) <= count:
+            return int(val)
+        console.print(f"  [red]Неверный номер: нужно 1-{count} (0 — отмена)[/]")
+
+
+def run_task(title: str, fn):
+    """Выполнить fn с индикацией >>> / DONE / FAIL (вывод без rich-разметки)."""
+    console.print(f">>> {title}", style="yellow", markup=False)
     try:
-        return fn()
+        result = fn()
     except subprocess.CalledProcessError as e:
-        console.print(f"[red]{title}: {e}[/]")
-        if e.stderr:
-            console.print(f"[red]{e.stderr[:500]}[/]")
-        elif e.output:
-            console.print(f"[red]{e.output[:500]}[/]")
-    except Exception as e:
-        console.print(f"[red]{title}: ошибка — {e}[/]")
-    return None
+        detail = e.stderr or e.output or ""
+        if isinstance(detail, bytes):
+            detail = detail.decode(errors="replace")
+        msg = f"FAIL {title}: {e}"
+        if detail:
+            msg += f"\n{str(detail).strip()[:500]}"
+        console.print(msg, style="red", markup=False)
+        return None
+    except Exception as e:  # ошибка действия не должна ронять TUI
+        console.print(f"FAIL {title}: ошибка — {e}", style="red", markup=False)
+        return None
+    if result is False:
+        console.print(f"FAIL {title}: операция не выполнена", style="red", markup=False)
+        return None
+    console.print(f"DONE {title}", style="bright_green", markup=False)
+    return result
 
 
-def run_cmd(cmd: str) -> None:
-    console.print(f"\n[dim]> {cmd}[/]")
+def run_cmd(cmd: "str | list[str]") -> None:
+    shown = cmd if isinstance(cmd, str) else " ".join(str(c) for c in cmd)
+    console.print(f"\n> {shown}", style="dim", markup=False)
     r = shell.run(cmd, capture=True, check=False)
     if r.stdout:
-        console.print(r.stdout[:2000])
+        console.print(r.stdout[:2000], markup=False)
     if r.stderr:
-        console.print(f"[red]{r.stderr[:500]}[/]")
-
-
-def parse_ssh_port() -> int:
-    import re
-    path = "/etc/ssh/sshd_config"
-    try:
-        with open(path) as f:
-            for line in f:
-                m = re.match(r"^\s*Port\s+(\d+)\s*$", line)
-                if m:
-                    return int(m.group(1))
-    except OSError:
-        pass
-    return 22
+        console.print(r.stderr[:500], style="red", markup=False)
 
 
 def ask_port(prompt: str = "Порт") -> "int | None":
     try:
-        return int(input(f"  {prompt}: ").strip())
+        port = int(input(f"  {prompt}: ").strip())
     except (ValueError, EOFError):
+        console.print("  [red]Порт должен быть числом от 1 до 65535[/]")
         return None
+    if not 1 <= port <= 65535:
+        console.print("  [red]Порт должен быть в диапазоне 1..65535[/]")
+        return None
+    return port
 
 
 def show_ufw_status(ufw: dict) -> None:
@@ -130,20 +200,19 @@ def show_ufw_status(ufw: dict) -> None:
 def pick_country(countries: list[tuple[str, str]]) -> str:
     for i, (code, name) in enumerate(countries, 1):
         console.print(f"    {i:>2}. {code} — {name}")
-    console.print("  Номер страны (пусто=авто):")
-    cn = input("> ").strip()
-    country = ""
-    if cn.isdigit() and 1 <= int(cn) <= len(countries):
-        country = countries[int(cn) - 1][0]
-    elif cn:
-        import re
-        if re.fullmatch(r"[A-Za-z]{2}", cn) and cn.upper() in {c[0] for c in countries}:
-            country = cn.upper()
-        else:
-            console.print("[red]Invalid country code[/]")
-            print("Invalid country code")
+    codes = {c[0].upper() for c in countries}
+    while True:
+        console.print("  Номер страны или код (пусто=авто):")
+        cn = input("> ").strip()
+        if not cn:
             return ""
-    return country
+        if cn.isdigit():
+            n = int(cn)
+            if 1 <= n <= len(countries):
+                return countries[n - 1][0]
+        elif re.fullmatch(r"[A-Za-z]{2}", cn) and cn.upper() in codes:
+            return cn.upper()
+        console.print("  [red]Неверный номер или код страны[/]")
 
 
 def ensure_working_country(name: str, countries: list[tuple[str, str]], port: int,
@@ -199,39 +268,35 @@ def remove_domain_flow(tag: str) -> None:
         return
     for i, d in enumerate(doms, 1):
         console.print(f"  {i}. {d}")
-    n = input("> ").strip()
-    if n.isdigit() and 1 <= int(n) <= len(doms):
-        remove_domain(tag, int(n) - 1)
-        console.print("  [bright_green]Удалён[/]")
+    n = ask_index("Номер домена", len(doms))
+    if n is None:
+        return
+    remove_domain(tag, n - 1)
+    console.print("  [bright_green]Удалён[/]")
 
 
 def restart_xray_services() -> None:
-    from vwn.cores import registry
-    run_cmd("systemctl restart " + " ".join(registry.get_core().services))
+    from vwn.cores import refresh
+    refresh.restart_active_services()
 
 
 def edit_list_in_editor(file_path: str) -> bool:
-    """Открыть файл списка в $EDITOR. Возвращает True если файл был изменён."""
-    if not os.path.isfile(file_path):
-        Path(file_path).parent.mkdir(parents=True, exist_ok=True)
-        Path(file_path).write_text("")
+    """Открыть файл списка в $EDITOR (с аргументами). True — файл изменён."""
+    path = Path(file_path)
+    if not path.is_file():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("")
+    before = path.read_text()
     editor = os.environ.get("EDITOR") or "nano"
-    tmp_path = None
+    argv = shlex.split(editor) + [str(path)]
+    console.print(f"  Открываю {editor}...", style="dim", markup=False)
     try:
-        with open(file_path) as f:
-            content = f.read()
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as tmp:
-            tmp.write(content)
-            tmp_path = tmp.name
-        console.print(f"  Открываю {editor}...")
-        result = subprocess.run([editor, tmp_path])
-        if result.returncode == 0:
-            new_content = Path(tmp_path).read_text()
-            shutil.move(tmp_path, file_path)
-            tmp_path = None
-            return new_content != content
+        result = subprocess.run(argv)
+    except FileNotFoundError:
+        console.print(f"  {editor} не найден", style="red", markup=False)
+        return False
+    if result.returncode != 0:
         console.print("  [yellow]Редактирование отменено[/]")
         return False
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            os.remove(tmp_path)
+    # Файл правится на месте: права/владелец и inode сохраняются.
+    return path.read_text() != before

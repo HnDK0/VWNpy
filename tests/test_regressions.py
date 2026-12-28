@@ -109,7 +109,6 @@ def test_main_menu_returns_after_submenu_error(monkeypatch):
     monkeypatch.setattr(menu, "wait_key", lambda: None)
     monkeypatch.setattr(menu, "manage_users",
                         lambda: (_ for _ in ()).throw(TypeError("boom")))
-    monkeypatch.setattr(menu.time, "sleep", lambda s: None)
     it = iter(["###", "1", "0"])
     monkeypatch.setattr(builtins, "input", lambda *a: next(it))
     menu.run_menu()  # не должно бросить исключение
@@ -135,3 +134,74 @@ def test_nginx_resolver_follows_local_resolver(monkeypatch, tmp_path):
     monkeypatch.setattr(system, "local_resolver_active", lambda: True)
     xray.write_nginx_loopback_config(str(tpl), str(out))
     assert "127.0.0.53" in out.read_text()
+
+
+# ── CLI vless-enc группа / qr Choice ───────────────────────────────
+
+def test_vless_enc_group_status_command(monkeypatch):
+    from click.testing import CliRunner
+    from vwn import cli as vcli
+    from vwn.modules import xray as xray_mod
+    monkeypatch.setattr(xray_mod, "read_vless_encryption",
+                        lambda: {"enabled": False, "decryption": "none",
+                                 "encryption": "none"})
+    r = CliRunner().invoke(vcli.cli, ["vless-enc", "status"])
+    assert r.exit_code == 0, r.output
+    assert "VLESS Encryption: off" in r.output
+
+
+def test_qr_rejects_unknown_type_before_init(monkeypatch):
+    from click.testing import CliRunner
+    from vwn import cli as vcli
+    from vwn.modules import users
+    def boom():
+        raise AssertionError("init_users_file вызван до валидации типа")
+    monkeypatch.setattr(users, "init_users_file", boom)
+    r = CliRunner().invoke(vcli.cli, ["qr", "--type", "nonsense"])
+    assert r.exit_code != 0
+    assert "Invalid value" in r.output or "invalid choice" in r.output.lower()
+
+
+def test_qr_incomplete_config_nonzero(monkeypatch, tmp_path):
+    from click.testing import CliRunner
+    from vwn import cli as vcli
+    from vwn.core import config
+    from vwn.modules import users
+    monkeypatch.setattr(config, "XRAY_DIR", str(tmp_path))
+    monkeypatch.setattr(config, "vwn_conf_get", lambda key: None)
+    monkeypatch.setattr(users, "init_users_file", lambda: None)
+    monkeypatch.setattr(users, "list_users", lambda: [])
+    r = CliRunner().invoke(vcli.cli, ["qr", "--type", "reality"])
+    assert r.exit_code != 0
+    assert "не полный" in r.output
+
+
+def test_build_qr_url_has_no_init_side_effects(monkeypatch):
+    from urllib.parse import unquote
+    from vwn.modules import sub, users
+    from vwn.modules import xray as xray_mod
+
+    monkeypatch.setattr(users, "init_users_file",
+                        lambda: (_ for _ in ()).throw(AssertionError("init_users_file")))
+    monkeypatch.setattr(users, "list_users",
+                        lambda: [{"uuid": "u-1", "label": "user1", "token": "t"}])
+    conf = {
+        "SERVER_IP": "1.2.3.4", "DOMAIN": "vpn.example.com",
+        "REALITY_PUBKEY": "pbk", "SHORT_ID": "sid",
+        "REALITY_MODE": "tcp", "GRPC_SERVICE": "svc",
+        "XHTTP_PATH": "/x", "WS_PATH": "/ws",
+        "REALITY_DEST": "microsoft.com:443",
+    }
+    monkeypatch.setattr(sub.config, "vwn_conf_get", lambda k: conf.get(k))
+    monkeypatch.setattr(users, "get_cached_flag", lambda: "FL")
+    monkeypatch.setattr(users, "get_active_modes_suffix", lambda: "")
+    monkeypatch.setattr(xray_mod, "read_vless_encryption",
+                        lambda: {"enabled": False, "decryption": "none",
+                                 "encryption": "none"})
+
+    url = sub.build_qr_url("reality")
+    assert url.startswith("vless://u-1@1.2.3.4:443")
+    assert "VL-Reality" in unquote(url)
+    import pytest
+    with pytest.raises(ValueError, match="CDN"):
+        sub.build_qr_url("grpc")

@@ -9,6 +9,7 @@ Modes:
 """
 
 import ipaddress
+import logging
 import os
 import random
 import re
@@ -23,7 +24,6 @@ from vwn.core.validate import validate_domain
 
 # ── Paths ─────────────────────────────────────────────────────────
 XRAY_DIR = "/usr/local/etc/xray"
-VWN_CONF = os.path.join(XRAY_DIR, "vwn.conf")
 DOMAINS_FILE = os.path.join(XRAY_DIR, "cdn_domains.txt")
 IPS_FILE = os.path.join(XRAY_DIR, "cdn_ips.txt")
 FOUND_FILE = os.path.join(XRAY_DIR, "cdn_found.txt")
@@ -169,7 +169,7 @@ def _read_lines(path: str) -> list[str]:
     try:
         return [l.strip() for l in Path(path).read_text().splitlines()
                 if l.strip() and not l.strip().startswith("#")]
-    except FileNotFoundError:
+    except (OSError, UnicodeDecodeError):
         return []
 
 
@@ -181,8 +181,10 @@ def _write(path: str, content: str) -> None:
 def _try_lock(path: str) -> bool:
     try:
         fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
-        os.write(fd, str(os.getpid()).encode())
-        os.close(fd)
+        try:
+            os.write(fd, str(os.getpid()).encode())
+        finally:
+            os.close(fd)
         return True
     except FileExistsError:
         try:
@@ -190,8 +192,38 @@ def _try_lock(path: str) -> bool:
             os.kill(pid, 0)
             return False
         except (ValueError, ProcessLookupError, FileNotFoundError):
-            Path(path).unlink(missing_ok=True)
+            try:
+                Path(path).unlink(missing_ok=True)
+            except OSError:
+                return False
             return _try_lock(path)
+        except (PermissionError, OSError):
+            return False
+    except (PermissionError, OSError):
+        return False
+
+
+def _lock_held(path: str) -> bool:
+    """Read-only проверка lock-файла: существует ли живой PID."""
+    try:
+        raw = Path(path).read_text().strip()
+    except (FileNotFoundError, PermissionError, OSError):
+        return False
+    try:
+        pid = int(raw)
+    except ValueError:
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 def _release_lock(path: str) -> None:
@@ -218,22 +250,19 @@ def check_ip(ip: str, timeout: int = 5) -> tuple[str, float, bool]:
     Returns (http_code, tcp_connect_ms, body_contains_h)."""
     try:
         r = shell.run([
-            "curl", "-s", "-o", "/dev/null", "-w",
-            "%{http_code} %{time_connect}",
+            "curl", "-s", "-w", "\n%{http_code} %{time_connect}",
             "--max-time", str(timeout), "--connect-timeout", str(timeout),
             "--connect-to", f"cloudflare.com:443:{ip}:443",
             "https://cloudflare.com/cdn-cgi/trace",
         ], capture=True, check=False, timeout=timeout + 3)
-        parts = (r.stdout or "").strip().split()
+        out = r.stdout or ""
+        body, sep, tail = out.rpartition("\n")
+        if not sep:
+            body, tail = "", out
+        parts = tail.strip().split()
         hc = parts[0] if parts else "000"
         ms = round(float(parts[1]) * 1000, 2) if len(parts) >= 2 and parts[1] != "0" else 9999
-        r2 = shell.run([
-            "curl", "-s", "--max-time", str(timeout),
-            "--connect-timeout", str(timeout),
-            "--connect-to", f"cloudflare.com:443:{ip}:443",
-            "https://cloudflare.com/cdn-cgi/trace",
-        ], capture=True, check=False, timeout=timeout + 3)
-        ok = "h=cloudflare.com" in (r2.stdout or "")
+        ok = "h=cloudflare.com" in body
         return hc, ms, ok
     except Exception:
         return "000", 9999, False
@@ -270,8 +299,10 @@ def resolve_domain(domain: str, timeout: int = 5) -> list[str]:
 
 def _random_ip_from_cidr(cidr: str) -> str:
     net = ipaddress.IPv4Network(cidr, strict=False)
-    hosts = list(net.hosts())
-    return str(hosts[secrets.randbelow(len(hosts))]) if hosts else str(net.network_address)
+    num = net.num_addresses
+    if num <= 2:
+        return str(net.network_address + secrets.randbelow(num))
+    return str(net.network_address + 1 + secrets.randbelow(num - 2))
 
 
 def _generate_sample(count: int) -> list[str]:
@@ -343,7 +374,16 @@ def find_best(mode: str, cur_ip: str = "") -> str | None:
     return result[0] if result else None
 
 
-def top_ips(current: str, count: int | None = None) -> list[str]:
+def read_top_files() -> "tuple[list[str], set[str]] | None":
+    """Прочитать FOUND_FILE/BLACKLIST_FILE один раз (None при ошибке чтения)."""
+    try:
+        return _read_lines(FOUND_FILE), set(_read_lines(BLACKLIST_FILE))
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def top_ips(current: str, count: int | None = None,
+            files: "tuple[list[str], set[str]] | None" = None) -> list[str]:
     """IPv4 для доп. ссылок/прокси: current первым, затем быстрые IP из FOUND_FILE."""
     current = (current or "").strip()
     if not current:
@@ -359,11 +399,11 @@ def top_ips(current: str, count: int | None = None) -> list[str]:
     count = min(max(count, 1), 10)
     if count <= 1:
         return [current]
-    try:
-        found = _read_lines(FOUND_FILE)
-        blacklist = set(_read_lines(BLACKLIST_FILE))
-    except (OSError, UnicodeDecodeError):
+    if files is None:
+        files = read_top_files()
+    if files is None:
         return [current]
+    found, blacklist = files
     result = [current]
     seen = {current}
     for line in found:
@@ -461,7 +501,13 @@ def _scan_and_save(count: int = 200, workers: int = 40, timeout: int = 3,
                 progress_cb(done, len(sample), len(results))
 
     with ThreadPoolExecutor(max_workers=workers) as ex:
-        ex.map(_work, sample)
+        futures = [ex.submit(_work, ip) for ip in sample]
+        for fut in futures:
+            try:
+                fut.result()
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "CDN scan worker failed: %s", exc)
 
     results.sort(key=lambda x: x[0])
     return results
@@ -515,7 +561,7 @@ def _scan_bg(count: int, workers: int, timeout: int) -> int:
 
 
 def scan_status() -> dict:
-    return {"running": not _try_lock(SCAN_LOCK)}
+    return {"running": _lock_held(SCAN_LOCK)}
 
 
 def scan_stop() -> None:
@@ -661,7 +707,7 @@ def set_mode(new_mode: str) -> None:
 
 # ── Status ────────────────────────────────────────────────────────
 
-def status() -> dict:
+def status(watcher: "bool | None" = None) -> dict:
     mode = config.vwn_conf_get("CDN_MODE") or "off"
     cur = ""
     try:
@@ -676,11 +722,13 @@ def status() -> dict:
                 cached_ping = Path(PING_CACHE).read_text().strip()
         except Exception:
             pass
+    if watcher is None:
+        watcher = watcher_active()
     return {
         "mode": mode,
         "ip": cur,
         "ping_ms": cached_ping,
-        "watcher": watcher_active(),
+        "watcher": watcher,
         "found_count": len(_read_lines(FOUND_FILE)),
     }
 

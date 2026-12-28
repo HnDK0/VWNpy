@@ -65,6 +65,26 @@ def get_tunnel_mode_from_file(path: str, tag: str) -> str:
     return get_tunnel_mode(cfg, tag)
 
 
+def get_tunnel_mode_current(tag: str) -> str:
+    """Режим туннеля: первый существующий Xray-JSON или runtime/state."""
+    import os
+
+    from vwn.core import config, tunnel_state
+
+    if config.core_name() != "mihomo":
+        for name in config.XRAY_CONFIG_FILES:
+            path = os.path.join(config.XRAY_DIR, name)
+            if not os.path.isfile(path):
+                continue
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    cfg = json.load(fh)
+            except (OSError, ValueError):
+                continue
+            return get_tunnel_mode(cfg, tag)
+    return get_tunnel_mode(tunnel_state.load_effective(), tag)
+
+
 def render_tunnel_status(name: str, mode: str, active: bool, country: str = "", method: str = "") -> str:
     if not active:
         state = C["red"] + "OFF" + C["reset"]

@@ -66,6 +66,22 @@ def parse_auto_args(argv: List[str]) -> InstallOptions:
     i = 0
     while i < len(argv):
         a = argv[i]
+        if a.startswith("--") and "=" in a:
+            flag, eq_val = a.split("=", 1)
+            if flag in _VALUE_FLAGS:
+                if not eq_val:
+                    raise ValueError(f"{flag} требует значение")
+                key = _VALUE_FLAGS[flag]
+                if key in ("reality_port", "ssh_port"):
+                    try:
+                        setattr(opts, key, int(eq_val))
+                    except ValueError:
+                        raise ValueError(
+                            f"{flag}: ожидается целое число, получено {eq_val!r}") from None
+                else:
+                    setattr(opts, key, eq_val)
+                i += 1
+                continue
         if a in _VALUE_FLAGS:
             key = _VALUE_FLAGS[a]
             if i + 1 >= len(argv):
@@ -73,7 +89,10 @@ def parse_auto_args(argv: List[str]) -> InstallOptions:
             val = argv[i + 1]
             i += 2
             if key in ("reality_port", "ssh_port"):
-                setattr(opts, key, int(val))
+                try:
+                    setattr(opts, key, int(val))
+                except ValueError:
+                    raise ValueError(f"{a}: ожидается целое число, получено {val!r}") from None
             else:
                 setattr(opts, key, val)
         elif a in _BOOL_FLAGS:
@@ -98,8 +117,16 @@ def validate_auto_options(opts: InstallOptions) -> None:
             raise ValueError("--cf-key обязателен при --cert-method cf")
 
     validate_port(opts.reality_port, 443, 65535)
+    _internal_ports = (8443, 50001, 50002, 50003, 40002, 40003, 40004,
+                       10808, 10809)
+    if opts.reality_port in _internal_ports:
+        raise ValueError(
+            f"--reality-port {opts.reality_port}: внутренний порт занят сервисами VWN")
     if opts.ssh_port:
         validate_port(opts.ssh_port, 1, 65535)
+        if opts.ssh_port in (opts.reality_port, *_internal_ports):
+            raise ValueError(
+                f"--ssh-port {opts.ssh_port}: конфликт с портом ядра/сервисов VWN")
 
     if opts.psiphon_country:
         if not (len(opts.psiphon_country) == 2 and opts.psiphon_country.isalpha()):
@@ -116,11 +143,10 @@ def _setup_ufw(ufw_allow) -> None:
     from vwn.modules.security import _parse_ssh_port
     ufw_allow(_parse_ssh_port(), "tcp", "SSH")
     ufw_allow(443, "tcp", "HTTPS/Reality")
-    shell.run(["ufw", "--force", "enable"], check=False, timeout=30)
+    shell.run(["ufw", "--force", "enable"], check=True, timeout=30)
 
 
 def _enable_start(service: str) -> None:
-    shell.run(["systemctl", "daemon-reload"], check=False)
     shell.run(["systemctl", "enable", service], check=True)
     shell.run(["systemctl", "restart", service], check=True)
 
@@ -145,6 +171,7 @@ def _provision_core(opts: "InstallOptions") -> None:
             reality_mode=opts.reality_mode,
         )
         config.vwn_conf_set("CORE", "xray")
+        shell.run(["systemctl", "daemon-reload"], check=False)
         return
 
     from vwn.cores import keystore, registry
@@ -212,6 +239,7 @@ def _provision_core(opts: "InstallOptions") -> None:
     )
     backend.provision(params)
     config.vwn_conf_set("CORE", "mihomo")
+    shell.run(["systemctl", "daemon-reload"], check=False)
 
 
 def run_install(argv: "list | None" = None) -> None:
@@ -219,41 +247,53 @@ def run_install(argv: "list | None" = None) -> None:
     if not shell.is_root():
         shell.die("Запустите от имени root (sudo bash install.sh)")
 
-    opts = parse_auto_args(argv or [])
     try:
+        opts = parse_auto_args(argv or [])
         validate_auto_options(opts)
     except ValueError as exc:
         shell.die(str(exc))
+    if opts.unknown:
+        shell.die("Неизвестные флаги: " + " ".join(opts.unknown))
 
     if not system.preflight():
         shell.die("Проверки окружения провалены.")
 
-    shell.run_task("Системный DNS", system.setup_system_dns)
-    shell.run_task("Swap при нехватке RAM", system.setup_swap)
+    failed: list[str] = []
 
-    for pkg in ("curl", "jq", "socat", "qrencode", "python3", "unzip",
+    def task(desc: str, func, *args, **kw) -> bool:
+        ok = shell.run_task(desc, func, *args, **kw)
+        if not ok:
+            failed.append(desc)
+        return ok
+
+    task("Системный DNS", system.setup_system_dns)
+    task("Swap при нехватке RAM", system.setup_swap)
+
+    packages = ("curl", "jq", "socat", "qrencode", "python3", "unzip",
                 "openssl", "e2fsprogs", "netcat-openbsd", "cron",
                 "gnupg2", "lsb-release", "software-properties-common",
-                "mmdb-bin"):
-        shell.run_task(f"Установка {pkg}", lambda p=pkg: system.install_package(p))
+                "mmdb-bin", "iproute2")
+    task("Установка пакетов", lambda: system.install_packages(packages))
 
-    shell.run_task(f"Установка nginx {system.NGINX_TARGET_VER} (из исходников)",
-                   system.install_nginx)
+    # install_nginx() возвращает False при успешном no-op (уже установлен);
+    # для run_task это не провал — оборачиваем в None.
+    task(f"Установка nginx {system.NGINX_TARGET_VER} (из исходников)",
+         lambda: (system.install_nginx(), None)[1])
 
     if opts.core == "mihomo":
         from vwn.cores import registry
-        shell.run_task("Установка mihomo", lambda: registry.get_core("mihomo").install())
+        task("Установка mihomo", lambda: registry.get_core("mihomo").install())
     else:
-        shell.run_task("Установка Xray-core", system.install_xray)
+        task("Установка Xray-core", system.install_xray)
 
     from vwn.modules.security import ufw_allow
     from vwn.modules.security import _parse_ssh_port, change_ssh_port
     if opts.ssh_port and opts.ssh_port != _parse_ssh_port():
-        shell.run_task("Смена SSH порта",
-                       lambda: change_ssh_port(opts.ssh_port))
+        task("Смена SSH порта",
+             lambda: change_ssh_port(opts.ssh_port))
 
-    shell.run_task("UFW (брандмауэр): правила + включение",
-                   lambda: _setup_ufw(ufw_allow))
+    task("UFW (брандмауэр): правила + включение",
+         lambda: _setup_ufw(ufw_allow))
 
     if not system.nginx_has_grpc_module():
         shell.die("nginx собран без http_grpc_module. "
@@ -262,38 +302,27 @@ def run_install(argv: "list | None" = None) -> None:
     # ── Безопасность ──────────────────────────────────────────────────
     if opts.bbr:
         from vwn.modules.security import bbr_enable
-        shell.run_task("BBR", bbr_enable)
+        task("BBR", bbr_enable)
     if opts.fail2ban:
         from vwn.modules.security import fail2ban_install
-        shell.run_task("Fail2Ban", fail2ban_install)
+        task("Fail2Ban", fail2ban_install)
     if opts.jail:
         from vwn.modules.security import webjail_enable
-        shell.run_task("WebJail (nginx)", webjail_enable)
+        task("WebJail (nginx)", webjail_enable)
     if not opts.ipv6:
         from vwn.modules.security import ipv6_disable
-        shell.run_task("Отключение IPv6", ipv6_disable)
+        task("Отключение IPv6", ipv6_disable)
     if opts.cpu_guard:
         from vwn.modules.security import cpu_guard_enable
-        shell.run_task("CPU Guard", cpu_guard_enable)
-
-    # ── Туннели ───────────────────────────────────────────────────────
-    if opts.psiphon_warp:
-        from vwn.modules.psiphon import install as install_psiphon
-        shell.run_task("Psiphon + WARP", lambda: install_psiphon(opts.psiphon_country, tunnel_mode="warp"))
-    elif opts.psiphon:
-        from vwn.modules.psiphon import install as install_psiphon
-        shell.run_task("Psiphon tunnel", lambda: install_psiphon(opts.psiphon_country))
-    if opts.no_warp:
-        from vwn.modules.warp import remove as remove_warp
-        shell.run_task("Удаление WARP", remove_warp)
+        task("CPU Guard", cpu_guard_enable)
 
     # ── Конфиги + сертификат + юниты + старт ──────────────────────────
-    shell.run_task(
+    task(
         "Генерация конфигов (Reality/gRPC/XHTTP + loopback-nginx + unit-файлы)",
         lambda: _provision_core(opts),
     )
 
-    shell.run_task(
+    task(
         f"SSL-сертификат ({opts.cert_method})",
         lambda: cert.provision_cert(opts.domain, opts.cert_method,
                                     opts.cf_email, opts.cf_key),
@@ -309,23 +338,43 @@ def run_install(argv: "list | None" = None) -> None:
     if not user_list:
         users.add_user("default")
 
-    shell.run_task("Генерация подписок (sub_map + .txt + .html + .yaml)",
-                   sub.rebuild_all_sub_files)
+    task("Генерация подписок (sub_map + .txt + .html + .yaml)",
+         sub.rebuild_all_sub_files)
 
-    shell.run_task("Проверка и перезагрузка nginx", shell.nginx_reload)
+    task("Проверка и перезагрузка nginx", shell.nginx_reload)
 
     from vwn.cores import registry
     core_services = list(registry.active_services(registry.get_core(opts.core)))
     for svc in core_services + [config.NGINX_SERVICE]:
-        shell.run_task(f"Включение и старт {svc}",
-                       lambda s=svc: _enable_start(s))
+        task(f"Включение и старт {svc}",
+             lambda s=svc: _enable_start(s))
+
+    # ── Туннели (после ядра/сертификата/старта — их outbound'ы попадают
+    #    в конфиги активного ядра и маршрутизацию) ─────────────────────
+    if opts.psiphon_warp:
+        from vwn.modules.psiphon import install as install_psiphon
+        task("Psiphon + WARP", lambda: install_psiphon(opts.psiphon_country, tunnel_mode="warp"))
+    elif opts.psiphon:
+        from vwn.modules.psiphon import install as install_psiphon
+        task("Psiphon tunnel", lambda: install_psiphon(opts.psiphon_country))
+    if opts.no_warp:
+        from vwn.modules.warp import remove as remove_warp
+        task("Удаление WARP", remove_warp)
+
+    from vwn.cores import refresh
+    task("Применение туннелей (рестарт активного ядра)",
+         refresh.restart_active_services)
+
+    if failed:
+        shell.die("Провалены шаги установки: " + "; ".join(failed))
 
     # ── Пост-инсталл ──────────────────────────────────────────────
     user_list = users.list_users()
     if user_list:
         u = user_list[0]
-        sub_url = f"https://{opts.domain}/sub/{u['label']}_{u['token']}.txt"
-        html_url = f"https://{opts.domain}/sub/{u['label']}_{u['token']}.html"
+        safe = users.safe_label(u["label"])
+        sub_url = f"https://{opts.domain}/sub/{safe}_{u['token']}.txt"
+        html_url = f"https://{opts.domain}/sub/{safe}_{u['token']}.html"
         console.print(f"\n{C['green']}=== Установка завершена ==={C['reset']}")
         console.print(f"\n  Подписка: {C['cyan']}{sub_url}{C['reset']}")
         console.print(f"\n  {C['yellow']}Полезные команды:{C['reset']}")

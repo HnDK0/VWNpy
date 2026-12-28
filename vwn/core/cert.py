@@ -12,11 +12,13 @@ Reality на 443 сертификат НЕ требует (TLS без серти
 import os
 
 from vwn.core import config, shell
+from vwn.core.validate import validate_domain
 
 
 def provision_cert(domain: str, method: str = "self",
                    cf_email: str = "", cf_key: str = "") -> None:
     """Выпустить/обновить сертификат в CERT_DIR (cert.pem + cert.key)."""
+    validate_domain(domain)
     os.makedirs(config.CERT_DIR, exist_ok=True)
     cert = os.path.join(config.CERT_DIR, "cert.pem")
     key = os.path.join(config.CERT_DIR, "cert.key")

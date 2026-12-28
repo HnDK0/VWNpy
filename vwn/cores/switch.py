@@ -3,49 +3,54 @@
 from __future__ import annotations
 
 import os
-import re
 import shutil
 import subprocess
 import time
 
 from vwn.core import config, shell
 
-from . import keystore, registry
+from . import keystore, refresh, registry
 
 _PENDING = "CORE_SWITCH_PENDING"
 _FROM = "CORE_SWITCH_FROM"
-_KEY_NAMES = ("REALITY_PUBKEY", "SHORT_ID", "VLESS_ENCRYPTION")
+_STAGE = "CORE_SWITCH_STAGE"
+_STAGE_STARTED = "started"
+_KEY_NAMES = ("REALITY_PRIVKEY", "REALITY_PUBKEY", "SHORT_ID",
+              "VLESS_ENCRYPTION", "VLESS_DECRYPTION")
 
 
 def _units_reload() -> None:
     shell.run(["systemctl", "daemon-reload"], check=False)
 
 
-def _stop_services(services: tuple[str, ...]) -> None:
-    for svc in services:
-        shell.run(["systemctl", "stop", svc], check=False)
-        shell.run(["systemctl", "disable", svc], check=False)
+def _systemctl_units(action: str, services) -> None:
+    units = tuple(dict.fromkeys(services))
+    if not units:
+        return
+    r = shell.run(["systemctl", action, *units], check=False, capture=True)
+    if (r is not None and getattr(r, "returncode", 0) != 0
+            and len(units) > 1):
+        # Батч с отсутствующим unit'ом может не применить остальные:
+        # добиваем по одному (отсутствующие юниты просто пропустятся).
+        for svc in units:
+            shell.run(["systemctl", action, svc], check=False, capture=True)
 
 
-def _stop_services_only(services: tuple[str, ...]) -> None:
-    for svc in services:
-        shell.run(["systemctl", "stop", svc], check=False)
+def _stop_services(services) -> None:
+    _systemctl_units("stop", services)
 
 
-def _disable_services(services: tuple[str, ...]) -> None:
-    for svc in services:
-        shell.run(["systemctl", "disable", svc], check=False)
+def _disable_services(services) -> None:
+    _systemctl_units("disable", services)
 
 
-def _enable_services(services: tuple[str, ...]) -> None:
-    for svc in services:
-        shell.run(["systemctl", "enable", svc], check=False)
+def _enable_services(services) -> None:
+    _systemctl_units("enable", services)
 
 
-def _start_services(services: tuple[str, ...]) -> list[str]:
+def _start_services(services) -> list[str]:
     failed: list[str] = []
     for svc in services:
-        shell.run(["systemctl", "enable", svc], check=False)
         r = shell.run(["systemctl", "start", svc], capture=True, check=False)
         if r is not None and r.returncode != 0:
             detail = (r.stderr or r.stdout or "").strip()
@@ -89,13 +94,8 @@ def _port_for(service: str) -> "int | None":
 
 
 def _port_listening(port: int) -> bool:
-    r = shell.run(["ss", "-tln"], capture=True, check=False, timeout=5)
-    if r is None:
-        return True
-    out = getattr(r, "stdout", "") or ""
-    if not out:
-        return True
-    return re.search(r":%d\b" % port, out) is not None
+    """Проверить, слушает ли порт (сокет, без `ss` и без «нет данных = True»)."""
+    return shell.port_listening(port, timeout=0.25)
 
 
 def _reality_tls_ok() -> bool:
@@ -149,21 +149,26 @@ def _transport_ok() -> bool:
 
 
 def _wait_services_ready(services: tuple[str, ...], timeout: float = 12.0) -> None:
-    """Дать mihomo поднять listeners: он грузит geosite несколько секунд."""
-    if not all(shell.service_active(svc) for svc in services):
+    """Дождаться активности сервисов и открытия их портов до таймаута."""
+    if not services:
+        return
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if all(shell.service_active(svc) for svc in services):
+            break
+        time.sleep(0.25)
+    else:
         return
     ports = [p for p in (_port_for(svc) for svc in services) if p]
     if not ports:
         return
-    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if all(_port_listening(p) for p in ports):
             return
-        time.sleep(0.5)
+        time.sleep(0.25)
 
 
 def _healthy(services: tuple[str, ...]) -> list[str]:
-    time.sleep(2)
     failed = [svc for svc in services if not shell.service_active(svc)]
     if failed:
         return failed
@@ -187,8 +192,8 @@ def _disabled_protocols() -> set[str]:
 
 
 def _clear_pending() -> None:
-    config.vwn_conf_del(_PENDING)
-    config.vwn_conf_del(_FROM)
+    for key in (_PENDING, _FROM, _STAGE):
+        config.vwn_conf_del(key)
 
 
 def _snapshot_keys() -> dict[str, "str | None"]:
@@ -197,12 +202,6 @@ def _snapshot_keys() -> dict[str, "str | None"]:
 
 def _keys_changed(before: dict[str, "str | None"]) -> bool:
     return any(config.vwn_conf_get(key) != value for key, value in before.items())
-
-
-def _check_mptcp(target) -> None:
-    value = (config.vwn_conf_get("MPTCP") or "").strip().lower()
-    if target.name == "mihomo" and value in ("on", "true", "1", "yes"):
-        raise RuntimeError("MPTCP=on: mihomo не поддерживает MPTCP inbound")
 
 
 def _backup_core(old) -> None:
@@ -234,6 +233,13 @@ def ensure_guard_unit() -> None:
             "[Install]\nWantedBy=multi-user.target\n")
     try:
         os.makedirs(config.SYSTEMD_DIR, exist_ok=True)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                current = fh.read()
+        except OSError:
+            current = None
+        if current == unit:
+            return
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(unit)
     except OSError:
@@ -242,15 +248,49 @@ def ensure_guard_unit() -> None:
     shell.run(["systemctl", "enable", "vwn-core-guard.service"], check=False)
 
 
+def _read_nginx_conf() -> "str | None":
+    try:
+        with open(config.NGINX_LOOPBACK_CONF, encoding="utf-8") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def _restore_nginx_conf(old: "str | None") -> None:
+    if old is None:
+        return
+    try:
+        with open(config.NGINX_LOOPBACK_CONF, "w", encoding="utf-8") as fh:
+            fh.write(old)
+    except OSError as exc:
+        from vwn.core.color import _err
+
+        _err.print(f"switch: не удалось восстановить "
+                   f"{config.NGINX_LOOPBACK_CONF}: {exc}")
+
+
+def _restart_nginx(backup: "str | None" = None) -> None:
+    try:
+        shell.run(["nginx", "-t"], check=True, capture=True, timeout=15)
+    except subprocess.CalledProcessError as exc:
+        _restore_nginx_conf(backup)
+        detail = ((getattr(exc, "stderr", None)
+                   or getattr(exc, "output", None) or "") or "").strip()[-500:]
+        raise RuntimeError(f"nginx -t не прошёл: {detail}") from exc
+    except Exception:
+        _restore_nginx_conf(backup)
+        raise
+    shell.run(["systemctl", "restart", config.NGINX_SERVICE], check=False)
+
+
 def _restore_old(old) -> None:
     config.vwn_conf_set("CORE", old.name)
-    try:
-        old.rebuild(refresh_ip=False)
-    except Exception:
-        pass
+    old.rebuild(refresh_ip=False)
     _units_reload()
-    _start_services(_active_services(old))
-    shell.run(["systemctl", "restart", config.NGINX_SERVICE], check=False)
+    active = _active_services(old)
+    _enable_services(active)
+    _start_services(active)
+    _restart_nginx()
 
 
 def recover_pending() -> None:
@@ -259,6 +299,7 @@ def recover_pending() -> None:
     if not pending:
         return
     from_name = config.vwn_conf_get(_FROM) or config.CORE_DEFAULT
+    stage = config.vwn_conf_get(_STAGE)
     try:
         target = registry.get_core(pending)
         old = registry.get_core(from_name)
@@ -267,13 +308,16 @@ def recover_pending() -> None:
         return
 
     target_services = _active_services(target)
-    if target_services and all(shell.service_active(svc) for svc in target_services):
+    if (stage == _STAGE_STARTED and target_services
+            and all(shell.service_active(svc) for svc in target_services)):
+        _stop_services(old.services)
+        _disable_services(old.services)
         config.vwn_conf_set("CORE", target.name)
-        _disable_services(_active_services(old))
         _clear_pending()
         return
 
-    _stop_services(target_services)
+    _stop_services(target.services)
+    _disable_services(target.services)
     _restore_old(old)
     _clear_pending()
 
@@ -284,69 +328,81 @@ def switch_to(name: str) -> None:
     old = registry.get_core()
     if target.name == old.name:
         target.rebuild(refresh_ip=True)
+        shell.nginx_reload()
+        if target.name != "mihomo":
+            # MihomoBackend.rebuild уже перезапускает активные сервисы
+            refresh.restart_active_services()
         return
 
-    _check_mptcp(target)
     if not target.available():
         target.install()
     keystore.migrate_from_xray_configs()
     keystore.repair_reality_pubkey()
+    # Xray-JSON -> TUNNELS_STATE до смены CORE (старые установки без state).
+    from vwn.core import tunnel_state
+    tunnel_state.sync()
+    if target.name == "xray":
+        # VE по умолчанию: если ключей нет, сгенерировать их до снапшота
+        # key-guard, иначе rebuild изменит ключи и переключение откатится.
+        from vwn.modules import xray as _xray
+        _xray.resolve_vless_policy()
     _backup_core(old)
     ensure_guard_unit()
 
     old_name = old.name
+    nginx_backup = _read_nginx_conf()
     config.vwn_conf_set(_PENDING, target.name)
     config.vwn_conf_set(_FROM, old_name)
-    # CORE переключаем на время rebuild: apply_users внутри rebuild должен
-    # попасть в target backend. После rebuild возвращаем old до health-gate.
-    config.vwn_conf_set("CORE", target.name)
-    before = _snapshot_keys()
     try:
+        # CORE переключаем на время rebuild: apply_users/_paths должны
+        # попасть в target backend. После rebuild возвращаем old до health-gate.
+        config.vwn_conf_set("CORE", target.name)
+        before = _snapshot_keys()
         target.rebuild(refresh_ip=False)
-        target.write_units(include_ws=True)
+        target.write_units()
         _units_reload()
         if _keys_changed(before):
             raise RuntimeError("Ключи изменились при переключении ядра")
+        config.vwn_conf_set("CORE", old_name)
+
+        target_services = _active_services(target)
+        # Останавливаем ВСЕ сервисы старого и целевого ядра, включая выключенные
+        # протоколы: иначе старый процесс может держать порт и новый не забиндится.
+        _stop_services(tuple(old.services) + tuple(target.services))
+        # nginx должен освободить 443 до старта mihomo-reality. При reality on
+        # новый конфиг слушает 127.0.0.1:8443, при reality off — 443.
+        _restart_nginx(nginx_backup)
+        busy = _wait_ports_free(target_services)
+        if busy:
+            raise RuntimeError(
+                "Порты не освободились: %s. Выполнен откат на %s."
+                % (", ".join(str(p) for p in busy), old.name)
+            )
+        start_errors = _start_services(target_services)
+        _wait_services_ready(target_services)
+        failed = _healthy(target_services)
+        if failed:
+            detail = ""
+            if start_errors:
+                detail = " Ошибки запуска: " + "; ".join(start_errors)
+            raise RuntimeError(
+                "Не удалось запустить %s: %s.%s Выполнен откат на %s."
+                % (target.name, ", ".join(failed), detail, old.name)
+            )
+
+        # health-gate пройден: включаем target, фиксируем стадию и коммитим.
+        _enable_services(target_services)
+        config.vwn_conf_set(_STAGE, _STAGE_STARTED)
+        _disable_services(old.services)
+        config.vwn_conf_set("CORE", target.name)
+        _clear_pending()
     except Exception:
-        _restore_old(old)
+        _stop_services(target.services)
+        _disable_services(target.services)
+        try:
+            _restore_old(old)
+        except Exception:
+            # откат не удался: оставляем PENDING, чтобы recover повторил его
+            raise
         _clear_pending()
         raise
-    config.vwn_conf_set("CORE", old_name)
-
-    target_services = _active_services(target)
-    _enable_services(target_services)
-    # Останавливаем ВСЕ сервисы старого и целевого ядра, включая выключенные
-    # протоколы: иначе старый процесс может держать порт и новый не забиндится.
-    _stop_services_only(old.services)
-    _stop_services_only(target.services)
-    # nginx должен освободить 443 до старта mihomo-reality. При reality on
-    # новый конфиг слушает 127.0.0.1:8443, при reality off — 443.
-    shell.run(["systemctl", "restart", config.NGINX_SERVICE], check=False)
-    busy = _wait_ports_free(target_services)
-    if busy:
-        _stop_services_only(target_services)
-        _restore_old(old)
-        _clear_pending()
-        raise RuntimeError(
-            "Порты не освободились: %s. Выполнен откат на %s."
-            % (", ".join(str(p) for p in busy), old.name)
-        )
-    start_errors = _start_services(target_services)
-    _wait_services_ready(target_services)
-
-    failed = _healthy(target_services)
-    if failed:
-        _stop_services_only(target_services)
-        _restore_old(old)
-        _clear_pending()
-        detail = ""
-        if start_errors:
-            detail = " Ошибки запуска: " + "; ".join(start_errors)
-        raise RuntimeError(
-            "Не удалось запустить %s: %s.%s Выполнен откат на %s."
-            % (target.name, ", ".join(failed), detail, old.name)
-        )
-
-    _disable_services(old.services)
-    config.vwn_conf_set("CORE", target.name)
-    _clear_pending()

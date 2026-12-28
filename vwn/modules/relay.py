@@ -4,7 +4,8 @@ import re
 import urllib.parse
 
 from vwn.core import config, shell
-from vwn.modules._outbound import add_outbound, remove_outbound
+from vwn.core.atomic import write_atomic
+from vwn.modules._outbound import add_outbound, read_cfg, remove_outbound
 
 TAG = "relay"
 CONFIG = "/usr/local/etc/xray/relay.json"
@@ -15,8 +16,10 @@ def configure(url: str) -> dict:
     _save_config(parsed)
     ob = _build_outbound(parsed)
     _apply_outbound(ob)
-    from vwn.cores.refresh import restart_active_services
-    restart_active_services()
+    from vwn.core import config as _cfg
+    if _cfg.core_name() != "mihomo":
+        from vwn.cores.refresh import restart_active_services
+        restart_active_services()
     return parsed
 
 
@@ -26,8 +29,10 @@ def remove() -> None:
     remove_outbound(TAG)
     from vwn.modules._domains import remove_file as _rmd
     _rmd(TAG)
-    from vwn.cores.refresh import restart_active_services
-    restart_active_services()
+    from vwn.core import config as _cfg
+    if _cfg.core_name() != "mihomo":
+        from vwn.cores.refresh import restart_active_services
+        restart_active_services()
 
 
 def add_domain(domain: str) -> bool:
@@ -49,33 +54,46 @@ def reapply_routing() -> None:
     """Повторно применить outbound + routing для Relay (после rebuild_configs)."""
     from vwn.core import config as _cfg
     mode = _cfg.vwn_conf_get("RELAY_TUNNEL_MODE") or ""
-    if not mode or not os.path.isfile(CONFIG):
+    if not os.path.isfile(CONFIG):
+        if mode:
+            from vwn.core.color import _err
+            _err.print("relay: relay.json не найден — outbound не восстановлен")
         return
-    with open(CONFIG) as f:
-        saved = json.load(f)
+    try:
+        with open(CONFIG) as f:
+            saved = json.load(f)
+    except (OSError, ValueError) as exc:
+        from vwn.core.color import _err
+        _err.print(f"relay: пропущен битый {CONFIG}: {exc}")
+        return
     ob = _build_outbound(saved)
     _apply_outbound(ob)
     from vwn.modules._outbound import _paths
     from vwn.modules.tunnels import insert_before_catchall
     from vwn.modules._domains import list_domains as _ld
-    domains = _ld(TAG) if mode == "Split" else []
+    rule = None
     if mode == "Global":
         rule = {"type": "field", "port": "0-65535", "outboundTag": TAG}
-    else:
-        domains_json = [f"domain:{d}" for d in domains]
-        rule = {"type": "field", "domain": domains_json, "outboundTag": TAG}
+    elif mode == "Split":
+        domains = _ld(TAG)
+        if not domains:
+            domains = ["whoer.net"]
+        rule = {"type": "field", "domain": [f"domain:{d}" for d in domains],
+                "outboundTag": TAG}
     for path in _paths():
         if not os.path.isfile(path):
             continue
-        with open(path) as f:
-            cfg = json.load(f)
+        cfg = read_cfg(path)
+        if cfg is None:
+            continue
         rules = cfg.setdefault("routing", {}).setdefault("rules", [])
-        rules = [r for r in rules
-                 if not (r.get("outboundTag") == TAG and "inboundTag" not in r)]
-        insert_before_catchall(rules, rule)
-        cfg["routing"]["rules"] = rules
-        with open(path, "w") as f:
-            json.dump(cfg, f, indent=2, ensure_ascii=False)
+        new_rules = [r for r in rules
+                     if not (r.get("outboundTag") == TAG and "inboundTag" not in r)]
+        if rule:
+            insert_before_catchall(new_rules, rule)
+        if new_rules != rules:
+            cfg["routing"]["rules"] = new_rules
+            write_atomic(path, json.dumps(cfg, indent=2, ensure_ascii=False))
     from vwn.cores.refresh import after_xray_config_change
     after_xray_config_change()
 
@@ -83,8 +101,13 @@ def reapply_routing() -> None:
 def status() -> dict:
     if not os.path.isfile(CONFIG):
         return {"configured": False}
-    with open(CONFIG) as f:
-        cfg = json.load(f)
+    try:
+        with open(CONFIG) as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        return {"configured": False}
+    if not isinstance(cfg, dict):
+        return {"configured": False}
     return {"configured": True, **cfg}
 
 
@@ -94,22 +117,20 @@ def _apply_outbound(ob: dict) -> None:
     for path in _paths():
         if not _os.path.isfile(path):
             continue
-        with open(path) as f:
-            xcfg = json.load(f)
+        xcfg = read_cfg(path)
+        if xcfg is None:
+            continue
         obs = xcfg.setdefault("outbounds", [])
         obs = [o for o in obs if o.get("tag") != TAG]
         obs.insert(-1, ob)
         xcfg["outbounds"] = obs
-        with open(path, "w") as f:
-            json.dump(xcfg, f, indent=2, ensure_ascii=False)
+        write_atomic(path, json.dumps(xcfg, indent=2, ensure_ascii=False))
     from vwn.cores.refresh import after_xray_config_change
     after_xray_config_change()
 
 
 def _save_config(data: dict) -> None:
-    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
-    with open(CONFIG, "w") as f:
-        json.dump(data, f, indent=2)
+    write_atomic(CONFIG, json.dumps(data, indent=2))
 
 
 def _parse_url(url: str) -> dict:
@@ -122,6 +143,7 @@ def _parse_url(url: str) -> dict:
             v = json.loads(decoded)
             return {"protocol": "vmess", "host": v.get("add", ""),
                     "port": v.get("port", 0), "uuid": v.get("id", ""),
+                    "user": "", "pass": "",
                     "security": v.get("tls", "none"), "sni": v.get("sni", ""),
                     "pbk": "", "sid": "", "net": v.get("net", "tcp"),
                     "path": v.get("path", "/"),
@@ -141,11 +163,15 @@ def _parse_url(url: str) -> dict:
     if not host or not port:
         raise ValueError(f"Invalid relay URL: {url}")
     result = {"protocol": proto, "host": host, "port": port,
-              "uuid": "", "security": "none", "sni": "", "pbk": "",
+              "uuid": "", "user": "", "pass": "",
+              "security": "none", "sni": "", "pbk": "",
               "sid": "", "net": "tcp", "path": "/", "ws_host": host,
               "service": "", "grpc_mode": "gun"}
+    if proto == "socks":
+        result["user"] = urllib.parse.unquote(parsed.username or "")
+        result["pass"] = urllib.parse.unquote(parsed.password or "")
     if proto in ("vless", "trojan"):
-        result["uuid"] = parsed.username or ""
+        result["uuid"] = urllib.parse.unquote(parsed.username or "")
         qs = urllib.parse.parse_qs(parsed.query)
         result["security"] = qs.get("security", ["none"])[0]
         result["sni"] = qs.get("sni", [""])[0]
@@ -163,9 +189,12 @@ def _parse_url(url: str) -> dict:
 def _build_outbound(cfg: dict) -> dict:
     proto = cfg["protocol"]
     if proto == "socks":
-        return {"tag": TAG, "protocol": "socks",
-                "settings": {"servers": [{"address": cfg["host"],
-                                          "port": cfg["port"]}]}}
+        settings = {"address": cfg["host"], "port": cfg["port"]}
+        if cfg.get("user"):
+            settings["user"] = cfg["user"]
+        if cfg.get("pass"):
+            settings["pass"] = cfg["pass"]
+        return {"tag": TAG, "protocol": "socks", "settings": settings}
     stream = {"network": cfg["net"], "security": cfg["security"]}
     if cfg["security"] == "reality":
         stream["realitySettings"] = {"serverName": cfg["sni"],
@@ -187,16 +216,21 @@ def _build_outbound(cfg: dict) -> dict:
                                   "allowInsecure": False}
     if proto == "vmess":
         return {"tag": TAG, "protocol": "vmess",
-                "settings": {"vnext": [{"address": cfg["host"],
-                                        "port": cfg["port"],
-                                        "users": [{"id": cfg["uuid"],
-                                                   "alterId": 0,
-                                                   "security": "auto"}]}]},
+                "settings": {"address": cfg["host"],
+                             "port": cfg["port"],
+                             "id": cfg["uuid"],
+                             "security": "auto"},
+                "streamSettings": stream}
+    if proto == "trojan":
+        return {"tag": TAG, "protocol": "trojan",
+                "settings": {"address": cfg["host"],
+                             "port": cfg["port"],
+                             "password": cfg["uuid"]},
                 "streamSettings": stream}
     return {"tag": TAG, "protocol": proto,
-            "settings": {"vnext": [{"address": cfg["host"],
-                                    "port": cfg["port"],
-                                    "users": [{"id": cfg["uuid"],
-                                               "encryption": "none",
-                                               "flow": ""}]}]},
+            "settings": {"address": cfg["host"],
+                         "port": cfg["port"],
+                         "id": cfg["uuid"],
+                         "encryption": "none",
+                         "flow": ""},
             "streamSettings": stream}

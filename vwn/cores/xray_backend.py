@@ -17,8 +17,7 @@ class XrayBackend:
     services = config.XRAY_SERVICES
     capabilities = frozenset({
         "reality-tcp", "reality-xhttp", "xhttp", "grpc", "ws",
-        "vless-enc", "mptcp-in", "mptcp-out", "bt-rule", "tfo",
-        "bbr-sockopt",
+        "vless-enc", "bt-rule", "tfo", "bbr-sockopt",
     })
 
     def available(self) -> bool:
@@ -59,15 +58,19 @@ class XrayBackend:
 
         xray.rebuild_configs(refresh_ip=refresh_ip)
 
-    def write_units(self, include_ws: bool = True) -> list[str]:
+    def write_units(self, include_ws: "bool | None" = None) -> list[str]:
         from vwn.modules import xray
+        from vwn.modules.sub import get_disabled_protocols
 
+        if include_ws is None:
+            ws_present = os.path.isfile(os.path.join(self.config_dir, "ws.json"))
+            include_ws = ws_present and "ws" not in get_disabled_protocols()
         return xray.write_xray_units(include_ws=include_ws)
 
     def apply_users(self, users: list[dict]) -> None:
         from vwn.modules import users as users_mod
 
-        users_mod.apply_users_to_configs()
+        users_mod.apply_users_to_configs(backend="xray")
 
     def generate_reality_keypair(self) -> tuple[str, str]:
         from vwn.modules import xray
@@ -78,3 +81,35 @@ class XrayBackend:
         from vwn.modules import xray
 
         return xray.generate_vless_keypair(strict=strict)
+
+    def refresh(self, restart: bool = True) -> None:
+        from vwn.modules import xray
+
+        xray.rebuild_configs(refresh_ip=False)
+        if restart:
+            self.restart_services()
+
+    def restart_services(self) -> None:
+        from . import refresh
+
+        refresh.restart_active_services()
+
+    def disable_protocol(self, proto: str) -> None:
+        from vwn.modules import xray
+
+        if proto == "reality":
+            xray.disable_reality()
+        elif proto in ("grpc", "xhttp", "ws"):
+            xray._toggle_protocol(proto, False)
+        else:
+            raise ValueError(f"Неизвестный протокол: {proto}")
+
+    def enable_protocol(self, proto: str) -> None:
+        from vwn.modules import xray
+
+        if proto == "reality":
+            xray.enable_reality()
+        elif proto in ("grpc", "xhttp", "ws"):
+            xray._toggle_protocol(proto, True)
+        else:
+            raise ValueError(f"Неизвестный протокол: {proto}")

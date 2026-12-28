@@ -10,10 +10,12 @@ import os
 import re
 import secrets
 import string
+import subprocess
 import sys
 from pathlib import Path
 
 from vwn.core import config, render
+from vwn.core.atomic import write_atomic
 from vwn.modules import users
 
 SUB_DIR = "/usr/local/etc/xray/sub"
@@ -60,7 +62,7 @@ def generate_reality_url(
     vless_encryption: str = "none",
 ) -> str:
     base = (
-        f"vless://{uuid_val}@{server_ip}:{port}"
+        f"vless://{uuid_val}@{_url_host(server_ip)}:{port}"
         f"?encryption={_urlencode(vless_encryption)}&security=reality"
         f"&sni={dest_host}&fp=chrome&pbk={pub_key}&sid={short_id}&support-x25519mlkem768=true"
     )
@@ -91,7 +93,7 @@ def generate_grpc_url(
     через CDN/чужой connect_host :authority иначе был бы IP.
     """
     return (
-        f"vless://{uuid_val}@{connect_host}:{port}"
+        f"vless://{uuid_val}@{_url_host(connect_host)}:{port}"
         f"?encryption={_urlencode(vless_encryption)}&security=tls"
         f"&sni={domain}&fp=chrome&alpn=h2"
         f"&type=grpc&path={_urlencode(service_name)}&serviceName={_urlencode(service_name)}"
@@ -112,7 +114,7 @@ def generate_xhttp_url(
 ) -> str:
     encoded_path = _urlencode(xhttp_path)
     url = (
-        f"vless://{uuid_val}@{connect_host}:{port}"
+        f"vless://{uuid_val}@{_url_host(connect_host)}:{port}"
         f"?encryption={_urlencode(vless_encryption)}&security=tls&type=xhttp&path={encoded_path}"
         f"&mode={mode}&alpn=h2&host={domain}&sni={domain}"
         f"&fp=chrome"
@@ -132,7 +134,7 @@ def generate_ws_url(
     vless_encryption: str = "none",
 ) -> str:
     return (
-        f"vless://{uuid_val}@{connect_host}:{port}"
+        f"vless://{uuid_val}@{_url_host(connect_host)}:{port}"
         f"?encryption={_urlencode(vless_encryption)}&security=tls"
         f"&sni={domain}&fp=chrome&alpn=http%2F1.1"
         f"&type=ws&path={_urlencode(ws_path)}&host={domain}"
@@ -144,6 +146,14 @@ def _urlencode(val: str) -> str:
     """URL-кодирование для фрагмента vless://."""
     from urllib.parse import quote
     return quote(val, safe="")
+
+
+def _url_host(host: str) -> str:
+    """IPv6-хост в URL берётся в квадратные скобки."""
+    h = (host or "").strip()
+    if ":" in h and not h.startswith("["):
+        return f"[{h}]"
+    return h
 
 
 def safe_label(label: str) -> str:
@@ -169,16 +179,15 @@ def generate_token(length: int = 32) -> str:
 def write_sub_file(output_dir: str, label: str, token: str, lines: list[str]) -> str:
     os.makedirs(output_dir, exist_ok=True)
     safe = safe_label(label)
-    for f in os.listdir(output_dir):
-        if users.is_sub_file_for(f, safe):
-            os.remove(os.path.join(output_dir, f))
+    if safe:
+        for f in os.listdir(output_dir):
+            if users.is_sub_file_for(f, safe):
+                os.remove(os.path.join(output_dir, f))
     filename = sub_filename(label, token)
     path = os.path.join(output_dir, filename)
     raw = "\n".join(lines)
     b64 = base64.b64encode(raw.encode()).decode()
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(b64)
-    os.chmod(path, 0o644)
+    write_atomic(path, b64, mode=0o644)
     return path
 
 
@@ -204,16 +213,22 @@ def build_mihomo_proxies(
     vless_encryption: str = "none",
     xhttp_cdn_mode: str = "auto",
     cdn_hosts: list[str] | None = None,
+    flag: "str | None" = None,
+    modes: "str | None" = None,
 ) -> list[dict]:
     proxies: list[dict] = []
     enc = "" if vless_encryption in ("", "none") else vless_encryption
     cdn = connect_host != domain
     hosts = cdn_hosts or [connect_host]
+    if flag is None:
+        flag = users.get_cached_flag()
+    if modes is None:
+        modes = users.get_active_modes_suffix()
 
     # gRPC только через CDN
     if cdn and grpc_service and "grpc" not in disabled:
         proxies.append({
-            "name": users.get_config_name("gRPC", label),
+            "name": users.get_config_name("gRPC", label, flag=flag, modes=modes),
             "type": "vless",
             "server": connect_host,
             "port": 443,
@@ -233,7 +248,7 @@ def build_mihomo_proxies(
     # XHTTP direct (можно скрыть при включённом CDN)
     if xhttp_path and "xhttp" not in disabled and xhttp_direct_enabled():
         proxies.append({
-            "name": users.get_config_name("XHTTP", label),
+            "name": users.get_config_name("XHTTP", label, flag=flag, modes=modes),
             "type": "vless",
             "server": server_ip,
             "port": 443,
@@ -263,7 +278,7 @@ def build_mihomo_proxies(
 
     # XHTTP через CDN
     if cdn and xhttp_path and "xhttp" not in disabled:
-        name_base = users.get_config_name("XHTTP-CDN", label)
+        name_base = users.get_config_name("XHTTP-CDN", label, flag=flag, modes=modes)
         for i, host in enumerate(hosts, 1):
             proxies.append({
                 "name": _cdn_name(name_base, i, host),
@@ -296,7 +311,7 @@ def build_mihomo_proxies(
 
     # WS только через CDN
     if cdn and ws_path and "ws" not in disabled:
-        name_base = users.get_config_name("WS", label)
+        name_base = users.get_config_name("WS", label, flag=flag, modes=modes)
         for i, host in enumerate(hosts, 1):
             proxies.append({
                 "name": _cdn_name(name_base, i, host),
@@ -320,7 +335,8 @@ def build_mihomo_proxies(
         dest_host = reality_dest.split(":", 1)[0]
         if reality_mode == "xhttp":
             proxies.append({
-                "name": users.get_config_name("Reality", label),
+                "name": users.get_config_name("Reality", label, flag=flag,
+                                             modes=modes, reality_mode=reality_mode),
                 "type": "vless",
                 "server": server_ip,
                 "port": int(reality_port_str),
@@ -354,7 +370,8 @@ def build_mihomo_proxies(
             })
         else:
             proxies.append({
-                "name": users.get_config_name("Reality", label),
+                "name": users.get_config_name("Reality", label, flag=flag,
+                                             modes=modes, reality_mode=reality_mode),
                 "type": "vless",
                 "server": server_ip,
                 "port": int(reality_port_str),
@@ -397,15 +414,7 @@ def _yaml_str(val) -> str:
         return "\n".join(lines)
     s = str(val)
     reserved = {"y", "n", "yes", "no", "true", "false", "on", "off", "null", "~"}
-    needs_quotes = (
-        not s
-        or " " in s
-        or ":" in s
-        or "#" in s
-        or s.lower() in reserved
-        or s[0] in "-?:,[]{}#&*!|>'\"%@`"
-    )
-    if needs_quotes:
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", s) or s.lower() in reserved:
         escaped = s.replace("\\", "\\\\").replace('"', '\\"')
         return f'"{escaped}"'
     return s
@@ -418,7 +427,7 @@ def generate_mihomo_yaml(proxies: list[dict]) -> str:
     for p in proxies:
         lines.append(f"  - name: {_yaml_str(p['name'])}")
         lines.append(f"    type: {p['type']}")
-        lines.append(f"    server: {p['server']}")
+        lines.append(f"    server: {_yaml_str(p['server'])}")
         lines.append(f"    port: {p['port']}")
         lines.append(f"    uuid: {p['uuid']}")
         lines.append(f"    udp: {str(p.get('udp', True)).lower()}")
@@ -467,9 +476,7 @@ def write_sub_yaml(output_dir: str, label: str, token: str, proxies: list[dict])
     filename = f"{safe}_{token}.yaml"
     path = os.path.join(output_dir, filename)
     content = generate_mihomo_yaml(proxies)
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(content)
-    os.chmod(path, 0o644)
+    write_atomic(path, content, mode=0o644)
     return path
 
 
@@ -503,7 +510,7 @@ def build_user_html_page(
         if "security=reality" in line:
             cfg_type = "reality"
             proto_label = "Reality"
-            m = re.search(r"@([^:]+)", line)
+            m = re.search(r"@(\[[^\]]+\]|[^:/]+)", line)
             host_disp = m.group(1) if m else (server_ip or "")
             cfg_cdn_ip = ""
         elif "type=grpc" in line:
@@ -517,7 +524,7 @@ def build_user_html_page(
             proto_label = "XHTTP"
             m = re.search(r"host=([^&#]+)", line)
             host_disp = m.group(1) if m else (domain or "")
-            sm = re.search(r"vless://[^@]+@([^:]+)", line)
+            sm = re.search(r"vless://[^@]+@(\[[^\]]+\]|[^:/]+)", line)
             host_ip = sm.group(1) if sm else ""
             cfg_cdn_ip = host_ip if (host_ip in cdn_hosts and cdn_ip) else ""
         elif "type=ws" in line:
@@ -525,7 +532,7 @@ def build_user_html_page(
             proto_label = "WS + TLS"
             m = re.search(r"host=([^&#]+)", line)
             host_disp = m.group(1) if m else (domain or "")
-            sm = re.search(r"vless://[^@]+@([^:]+)", line)
+            sm = re.search(r"vless://[^@]+@(\[[^\]]+\]|[^:/]+)", line)
             host_ip = sm.group(1) if sm else ""
             cfg_cdn_ip = host_ip if (host_ip in cdn_hosts and cdn_ip) else ""
         else:
@@ -626,17 +633,8 @@ def build_user_html_page(
         page = page.replace(placeholder, value)
 
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
-    with open(output_path, "w", encoding="utf-8") as f:
-        f.write(page)
-    os.chmod(output_path, 0o644)
+    write_atomic(output_path, page, mode=0o644)
     return output_path
-
-
-def get_conf_or_fail(key: str) -> str:
-    val = config.vwn_conf_get(key)
-    if not val:
-        raise RuntimeError(f"vwn.conf: {key} не задан")
-    return val
 
 
 def get_conf_or_none(key: str) -> "str | None":
@@ -665,11 +663,19 @@ def build_user_sub_file(
     server_ip: str,
     output_dir: "str | None" = None,
     template_dir: "str | None" = None,
+    flag: "str | None" = None,
+    modes: "str | None" = None,
+    connect_host: "str | None" = None,
+    cdn_hosts: "list[str] | None" = None,
 ) -> None:
     """Сгенерировать .txt (base64) и .html для одного пользователя."""
     if output_dir is None:
         output_dir = SUB_DIR
     os.makedirs(output_dir, exist_ok=True)
+    if flag is None:
+        flag = users.get_cached_flag()
+    if modes is None:
+        modes = users.get_active_modes_suffix()
 
     grpc_service = get_conf_or_none("GRPC_SERVICE") or ""
     grpc_mode = get_conf_or_none("GRPC_MODE") or "gun"
@@ -680,19 +686,25 @@ def build_user_sub_file(
     reality_dest = get_conf_or_none("REALITY_DEST") or "microsoft.com:443"
     pub_key = get_conf_or_none("REALITY_PUBKEY") or ""
     short_id = get_conf_or_none("SHORT_ID") or ""
+    reality_mode = get_conf_or_none("REALITY_MODE") or "tcp"
+    xhttp_path_reality = get_conf_or_none("REALITY_XHTTP_PATH") or ""
+    xhttp_extra_mode = get_conf_or_none("REALITY_XHTTP_MODE") or "auto"
+    ws_path_conf = get_conf_or_none("WS_PATH") or ""
 
-    connect_host = domain
-    try:
-        ch = Path(config.connect_host_file_path()).read_text().strip()
-        if ch:
-            connect_host = ch
-    except (OSError, ValueError):
-        pass
+    if connect_host is None:
+        connect_host = domain
+        try:
+            ch = Path(config.connect_host_file_path()).read_text().strip()
+            if ch:
+                connect_host = ch
+        except (OSError, ValueError):
+            pass
     cdn_ip = connect_host if connect_host != domain else ""
-    cdn_hosts: list[str] = []
-    if connect_host != domain:
-        from vwn.modules import cdn as cdn_mod
-        cdn_hosts = cdn_mod.top_ips(connect_host)
+    if cdn_hosts is None:
+        cdn_hosts = []
+        if connect_host != domain:
+            from vwn.modules import cdn as cdn_mod
+            cdn_hosts = cdn_mod.top_ips(connect_host)
 
     hosts = cdn_hosts or [connect_host]
     lines: list[str] = []
@@ -703,7 +715,7 @@ def build_user_sub_file(
 
     # gRPC только через CDN
     if connect_host != domain and grpc_service and "grpc" not in disabled:
-        name_grpc = users.get_config_name("gRPC", label)
+        name_grpc = users.get_config_name("gRPC", label, flag=flag, modes=modes)
         lines.append(generate_grpc_url(
             uuid_val, connect_host, 443, grpc_service, domain, name_grpc,
             mode=grpc_mode, vless_encryption=enc,
@@ -711,7 +723,7 @@ def build_user_sub_file(
 
     # XHTTP direct (можно скрыть при включённом CDN)
     if xhttp_path and "xhttp" not in disabled and xhttp_direct_enabled():
-        name_xhttp = users.get_config_name("XHTTP", label)
+        name_xhttp = users.get_config_name("XHTTP", label, flag=flag, modes=modes)
         lines.append(generate_xhttp_url(
             uuid_val, server_ip, 443, xhttp_path, domain, name_xhttp,
             mode=xhttp_mode, extra_json=client_extra_direct, vless_encryption=enc,
@@ -719,7 +731,7 @@ def build_user_sub_file(
 
     # XHTTP через CDN
     if connect_host != domain and xhttp_path and "xhttp" not in disabled:
-        name_xhttp_cdn = users.get_config_name("XHTTP-CDN", label)
+        name_xhttp_cdn = users.get_config_name("XHTTP-CDN", label, flag=flag, modes=modes)
         for i, host in enumerate(hosts, 1):
             name = _cdn_name(name_xhttp_cdn, i, host)
             lines.append(generate_xhttp_url(
@@ -728,9 +740,8 @@ def build_user_sub_file(
             ))
 
     # WS только через CDN
-    ws_path_conf = get_conf_or_none("WS_PATH") or ""
     if connect_host != domain and ws_path_conf and "ws" not in disabled:
-        name_ws = users.get_config_name("WS", label)
+        name_ws = users.get_config_name("WS", label, flag=flag, modes=modes)
         for i, host in enumerate(hosts, 1):
             name = _cdn_name(name_ws, i, host)
             lines.append(generate_ws_url(
@@ -740,10 +751,8 @@ def build_user_sub_file(
 
     if pub_key and short_id and "reality" not in disabled:
         dest_host = reality_dest.split(":", 1)[0]
-        name_reality = users.get_config_name("Reality", label)
-        reality_mode = get_conf_or_none("REALITY_MODE") or "tcp"
-        xhttp_path_reality = get_conf_or_none("REALITY_XHTTP_PATH") or ""
-        xhttp_extra_mode = get_conf_or_none("REALITY_XHTTP_MODE") or "auto"
+        name_reality = users.get_config_name("Reality", label, flag=flag,
+                                             modes=modes, reality_mode=reality_mode)
         lines.append(generate_reality_url(
             uuid_val, server_ip, int(reality_port_str),
             short_id, dest_host, pub_key, name_reality,
@@ -755,17 +764,14 @@ def build_user_sub_file(
     write_sub_file(output_dir, label, token, lines)
 
     # YAML-подписка для mihomo (с ping-interval и т.д.)
-    reality_mode = get_conf_or_none("REALITY_MODE") or "tcp"
-    xhttp_path_reality = get_conf_or_none("REALITY_XHTTP_PATH") or ""
-    xhttp_extra_mode = get_conf_or_none("REALITY_XHTTP_MODE") or "auto"
-    ws_path_conf = get_conf_or_none("WS_PATH") or ""
     proxies = build_mihomo_proxies(
         uuid_val, label, domain, connect_host, server_ip,
         grpc_service, grpc_mode, xhttp_path, xhttp_mode,
         reality_port_str, reality_dest, pub_key, short_id,
         reality_mode, xhttp_path_reality, xhttp_extra_mode,
-        disabled, ws_path=ws_path_conf, vless_encryption=get_vless_encryption(),
+        disabled, ws_path=ws_path_conf, vless_encryption=enc,
         xhttp_cdn_mode=xhttp_cdn_mode, cdn_hosts=cdn_hosts,
+        flag=flag, modes=modes,
     )
     write_sub_yaml(output_dir, label, token, proxies)
 
@@ -790,17 +796,106 @@ def write_sub_map(conf_dir: str, country: str = "RU") -> str:
     content = (
         "# Cloudflare real IP restore\n"
         "map $uri $sub_label {\n"
-        f'    ~^/sub/(?<label>[A-Za-z0-9_-]+)_[A-Za-z0-9]+\\.txt$  "{country} VLESS | $label";\n'
-        f'    ~^/sub/(?<label>[A-Za-z0-9_-]+)_[A-Za-z0-9]+\\.yaml$ "{country} VLESS | $label";\n'
+        f'    ~^/sub/(?<label>[A-Za-z0-9_-]*)_[A-Za-z0-9]+\\.txt$  "{country} VLESS | $label";\n'
+        f'    ~^/sub/(?<label>[A-Za-z0-9_-]*)_[A-Za-z0-9]+\\.yaml$ "{country} VLESS | $label";\n'
         f'    default                                                "{country} VLESS";\n'
         "}\n"
     )
     os.makedirs(conf_dir, exist_ok=True)
     path = os.path.join(conf_dir, "sub_map.conf")
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(content)
-    os.chmod(path, 0o644)
+    write_atomic(path, content, mode=0o644)
     return path
+
+
+def build_qr_url(kind: str) -> str:
+    """Собрать клиентскую ссылку для QR (без побочных эффектов)."""
+    from vwn.modules import xray as _xray
+
+    users_list = users.list_users()
+    first = users_list[0] if users_list else {}
+    uuid = first.get("uuid") or config.vwn_conf_get("UUID")
+    label = first.get("label") or config.vwn_conf_get("USER_LABEL") or "default"
+    ip = config.vwn_conf_get("SERVER_IP")
+    domain = config.vwn_conf_get("DOMAIN")
+    pubkey = config.vwn_conf_get("REALITY_PUBKEY")
+    short_id = config.vwn_conf_get("SHORT_ID")
+    grpc_service = config.vwn_conf_get("GRPC_SERVICE")
+    grpc_mode = config.vwn_conf_get("GRPC_MODE") or "gun"
+    xhttp_path = config.vwn_conf_get("XHTTP_PATH")
+    xhttp_mode = config.vwn_conf_get("XHTTP_MODE") or "auto"
+    xhttp_cdn_mode = config.vwn_conf_get("XHTTP_CDN_MODE") or "auto"
+    _ve = _xray.read_vless_encryption()
+    enc = _ve["encryption"] if _ve["enabled"] else "none"
+    if not all([uuid, ip, domain]):
+        raise ValueError("Конфиг не полный (запустите vwn install)")
+    dest_host = (config.vwn_conf_get("REALITY_DEST")
+                 or config.vwn_conf_get("DOMAIN")
+                 or "example.com").split(":")[0]
+
+    if kind == "reality":
+        reality_mode = config.vwn_conf_get("REALITY_MODE") or "tcp"
+        xhttp_path_reality = config.vwn_conf_get("REALITY_XHTTP_PATH") or ""
+        xhttp_extra_mode = config.vwn_conf_get("REALITY_XHTTP_MODE") or "auto"
+        return generate_reality_url(
+            uuid, ip, 443, short_id or "", dest_host, pubkey or "",
+            users.get_config_name("Reality", label), mode=reality_mode,
+            xhttp_path=xhttp_path_reality, xhttp_mode=xhttp_extra_mode,
+            extra_json=_xhttp_client_extra_json(),
+        )
+    if kind == "grpc":
+        if not grpc_service:
+            raise ValueError("gRPC не настроен (GRPC_SERVICE пуст) — выполните vwn rebuild")
+        connect_host = config.connect_host() or domain
+        if connect_host == domain:
+            raise ValueError("gRPC публикуется только через CDN (CDN не включён)")
+        return generate_grpc_url(
+            uuid, connect_host, 443, grpc_service, domain,
+            users.get_config_name("gRPC", label), mode=grpc_mode,
+            vless_encryption=enc,
+        )
+    if kind == "xhttp":
+        if not xhttp_direct_enabled():
+            raise ValueError(
+                "XHTTP direct скрыт (XHTTP_DIRECT=off) — используйте --type xhttp-cdn"
+            )
+        return generate_xhttp_url(
+            uuid, ip, 443, xhttp_path or "/xhttp", domain,
+            users.get_config_name("XHTTP", label), mode=xhttp_mode,
+            extra_json=_xhttp_client_extra_json(cdn=False), vless_encryption=enc,
+        )
+    if kind == "xhttp-cdn":
+        connect_host = config.connect_host() or domain
+        if connect_host == domain:
+            raise ValueError("CDN не включён (connect_host == domain)")
+        return generate_xhttp_url(
+            uuid, connect_host, 443, xhttp_path or "/xhttp", domain,
+            users.get_config_name("XHTTP-CDN", label), mode=xhttp_cdn_mode or "auto",
+            extra_json=_xhttp_client_extra_json(cdn=True), vless_encryption=enc,
+        )
+    if kind == "ws":
+        ws_path = config.vwn_conf_get("WS_PATH")
+        if not ws_path:
+            raise ValueError("WS не настроен (WS_PATH пуст) — выполните vwn rebuild")
+        connect_host = config.connect_host() or domain
+        if connect_host == domain:
+            raise ValueError("WS публикуется только через CDN (CDN не включён)")
+        return generate_ws_url(
+            uuid, connect_host, 443, ws_path, domain,
+            users.get_config_name("WS", label), vless_encryption=enc,
+        )
+    raise ValueError(f"Неизвестный тип QR: {kind}")
+
+
+def render_qr(url: str) -> str:
+    """Вернуть ASCII QR из qrencode, либо саму ссылку при ошибке."""
+    try:
+        r = subprocess.run(["qrencode", "-t", "ANSIUTF8"], input=url,
+                           capture_output=True, text=True)
+    except OSError:
+        r = None
+    if r is not None and r.returncode == 0 and r.stdout:
+        return r.stdout
+    return url
 
 
 def rebuild_all_sub_files(
@@ -835,11 +930,26 @@ def rebuild_all_sub_files(
         return 0
 
     write_sub_map(config.NGINX_CONF_DIR)
+    flag = users.get_cached_flag()
+    modes = users.get_active_modes_suffix()
+    connect_host = domain
+    try:
+        ch = Path(config.connect_host_file_path()).read_text().strip()
+        if ch:
+            connect_host = ch
+    except (OSError, ValueError):
+        pass
+    cdn_hosts: list[str] = []
+    if connect_host != domain:
+        from vwn.modules import cdn as cdn_mod
+        cdn_hosts = cdn_mod.top_ips(connect_host, files=cdn_mod.read_top_files())
     count = 0
     for u in users.list_users():
         build_user_sub_file(u["uuid"], u["label"], u["token"],
                             domain, server_ip,
-                            output_dir=output_dir, template_dir=template_dir)
+                            output_dir=output_dir, template_dir=template_dir,
+                            flag=flag, modes=modes,
+                            connect_host=connect_host, cdn_hosts=cdn_hosts)
         count += 1
     if count == 0:
         print("Подписки не пересобраны: нет пользователей", file=sys.stderr)

@@ -17,6 +17,7 @@ def paths(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "NGINX_LOOPBACK_PORT", 8443)
     monkeypatch.setattr(config, "XRAY_GRPC_PORT", 50001)
     monkeypatch.setattr(config, "XRAY_XHTTP_PORT", 50002)
+    monkeypatch.setattr(xray, "derive_reality_public", lambda priv: "PUB")
     return tmp_path
 
 
@@ -165,7 +166,7 @@ def test_provision_writes_valid_configs(paths):
     assert "keepalive_timeout 30m" in ng
     assert "root /usr/local/etc/xray" in ng              # подписки (root, файлы в sub/)
     # yaml-подписки для mihomo (regex должен совпадать с именем файла)
-    assert "location ~ ^/sub/[A-Za-z0-9_-]+_[A-Za-z0-9]+\\.yaml$" in ng
+    assert "location ~ ^/sub/[A-Za-z0-9_-]*_[A-Za-z0-9]+\\.yaml$" in ng
     assert "proxy_pass https://www.openstreetmap.org/" in ng
     assert "Strict-Transport-Security" in ng
     # 3 независимых unit-файла (reality/grpc/xhttp)
@@ -793,3 +794,347 @@ def test_nginx_locations_do_not_set_zero_body_buffer():
         assert "client_body_buffer_size" not in block
         assert "client_max_body_size 0;" in block
         assert "grpc_pass grpc://127.0.0.1:" in block
+
+
+def test_write_json_xray_perms(paths):
+    p = paths / "xray" / "grpc.json"
+    xray._write_json(str(p), {"a": 1})
+    if os.name == "posix":
+        assert os.stat(p).st_mode & 0o777 == 0o640
+    rp = paths / "xray" / "xray-reality.json"
+    xray._write_json(str(rp), {"a": 1})
+    if os.name == "posix":
+        assert os.stat(rp).st_mode & 0o777 == 0o640
+
+
+def test_read_json_broken_returns_none(tmp_path):
+    p = tmp_path / "bad.json"
+    p.write_text("{not json", encoding="utf-8")
+    assert xray._read_json(str(p)) is None
+
+
+def test_rebuild_preserves_off_relay_outbound(paths, monkeypatch):
+    from vwn.modules import relay
+    monkeypatch.setattr(relay, "CONFIG", str(paths / "xray" / "relay.json"))
+    xray.provision_configs(
+        "vpn.example.com", "https://www.openstreetmap.org/",
+        "microsoft.com:443", private_key="PRIV",
+    )
+    with open(relay.CONFIG, "w") as f:
+        json.dump({"protocol": "socks", "host": "1.2.3.4", "port": 1080}, f)
+
+    xray.rebuild_configs()
+
+    rc = json.loads((paths / "xray" / "xray-reality.json").read_text(encoding="utf-8"))
+    tags = [o["tag"] for o in rc["outbounds"]]
+    assert "relay" in tags, "installed OFF relay outbound must survive rebuild"
+    assert not [r for r in rc["routing"]["rules"] if r.get("outboundTag") == "relay"]
+
+
+def test_rebuild_preserves_off_psiphon_outbound(paths, monkeypatch):
+    from vwn.modules import psiphon
+    bin_path = paths / "psiphon-tunnel-core"
+    bin_path.write_text("x", encoding="utf-8")
+    monkeypatch.setattr(psiphon, "BIN", str(bin_path))
+    xray.provision_configs(
+        "vpn.example.com", "https://www.openstreetmap.org/",
+        "microsoft.com:443", private_key="PRIV",
+    )
+
+    xray.rebuild_configs()
+
+    rc = json.loads((paths / "xray" / "xray-reality.json").read_text(encoding="utf-8"))
+    tags = [o["tag"] for o in rc["outbounds"]]
+    assert "psiphon" in tags, "installed OFF psiphon outbound must survive rebuild"
+    assert not [r for r in rc["routing"]["rules"] if r.get("outboundTag") == "psiphon"]
+
+
+def test_rebuild_preserves_off_tor_outbound(paths, monkeypatch):
+    from vwn.modules import tor
+    torrc = paths / "torrc"
+    torrc.write_text("SocksPort 127.0.0.1:40003\n", encoding="utf-8")
+    monkeypatch.setattr(tor, "CONFIG", str(torrc))
+    xray.provision_configs(
+        "vpn.example.com", "https://www.openstreetmap.org/",
+        "microsoft.com:443", private_key="PRIV",
+    )
+
+    xray.rebuild_configs()
+
+    rc = json.loads((paths / "xray" / "xray-reality.json").read_text(encoding="utf-8"))
+    tags = [o["tag"] for o in rc["outbounds"]]
+    assert "tor" in tags, "installed OFF tor outbound must survive rebuild"
+    assert not [r for r in rc["routing"]["rules"] if r.get("outboundTag") == "tor"]
+
+
+def test_xray_backend_write_units_respects_ws_disabled(tmp_path, monkeypatch):
+    from vwn.cores.xray_backend import XrayBackend
+
+    xd = tmp_path / "xray"
+    xd.mkdir()
+    monkeypatch.setattr(config, "XRAY_DIR", str(xd))
+    monkeypatch.setattr(config, "SYSTEMD_DIR", str(tmp_path / "systemd"))
+    backend = XrayBackend()
+    backend.config_dir = str(xd)
+    (xd / "ws.json").write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr("vwn.modules.sub.get_disabled_protocols", lambda: {"ws"})
+    names = {os.path.basename(u) for u in backend.write_units()}
+    assert "xray-ws.service" not in names
+    assert "xray-reality.service" in names
+
+    monkeypatch.setattr("vwn.modules.sub.get_disabled_protocols", lambda: set())
+    names = {os.path.basename(u) for u in backend.write_units()}
+    assert "xray-ws.service" in names
+
+    (xd / "ws.json").unlink()
+    names = {os.path.basename(u) for u in backend.write_units()}
+    assert "xray-ws.service" not in names
+
+
+def test_rebuild_configs_applies_users_without_restart(paths, monkeypatch):
+    from vwn.modules import users
+
+    xray.provision_configs(
+        "vpn.example.com", "https://www.openstreetmap.org/",
+        "microsoft.com:443", private_key="PRIV",
+    )
+    calls = []
+    monkeypatch.setattr(users, "apply_users_to_configs",
+                        lambda *a, **k: calls.append((a, k)))
+
+    xray.rebuild_configs()
+
+    assert calls == [((), {"restart": False, "backend": "xray"})]
+
+
+# ── P1-5: инъекции в nginx/JSON и валидация путей ──────────────────
+
+@pytest.mark.parametrize("bad", ["a b", "a;b", "a\nb", "a/../b", "{x}", "/a b"])
+def test_norm_path_rejects_bad(bad):
+    with pytest.raises(ValueError):
+        xray._norm_path(bad)
+
+
+def test_norm_path_accepts_valid():
+    assert xray._norm_path("v2/api/abc-1_x.y") == "/v2/api/abc-1_x.y"
+    assert xray._norm_path("/v2/api/abc/") == "/v2/api/abc"
+    assert xray._norm_path("") == "/"
+
+
+@pytest.mark.parametrize("bad", [
+    "https://a.com/x;\nlocation /evil { return 200; }\n",
+    "https://a.com/x\n",
+    "https://a.com/x y",
+    "http://a.com/x",
+    "https://a.com/x;",
+])
+def test_update_stub_url_rejects_injection(paths, bad):
+    config.vwn_conf_set("STUB_URL", "https://good.example.com/")
+    with pytest.raises(ValueError):
+        xray.update_stub_url(bad)
+    assert config.vwn_conf_get("STUB_URL") == "https://good.example.com/"
+
+
+def test_update_xhttp_path_rejects_bad_input(paths):
+    xray.provision_configs("vpn.example.com", "https://www.openstreetmap.org/",
+                           "microsoft.com:443", private_key="PRIV")
+    old = config.vwn_conf_get("XHTTP_PATH")
+    with pytest.raises(ValueError):
+        xray.update_xhttp_path("a b{")
+    assert config.vwn_conf_get("XHTTP_PATH") == old
+
+
+def test_update_xhttp_path_checks_nginx_t(paths, monkeypatch):
+    import subprocess
+    xray.provision_configs("vpn.example.com", "https://www.openstreetmap.org/",
+                           "microsoft.com:443", private_key="PRIV")
+    import vwn.modules.sub as sub_mod
+    monkeypatch.setattr(sub_mod, "rebuild_all_sub_files", lambda *a, **k: 0)
+    calls = []
+
+    def fake_run(cmd, *a, **kw):
+        calls.append((list(cmd), kw))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    monkeypatch.setattr(xray.shell, "run", fake_run)
+
+    xray.update_xhttp_path("/new/path")
+    assert config.vwn_conf_get("XHTTP_PATH") == "/new/path"
+    ng = (paths / "xray_loopback.conf").read_text(encoding="utf-8")
+    assert "location ^~ /new/path {" in ng
+    t_calls = [kw for cmd, kw in calls if cmd == ["nginx", "-t"]]
+    assert t_calls and t_calls[0].get("check") is True
+
+
+def test_update_xhttp_path_rolls_back_nginx_on_bad_config(paths, monkeypatch):
+    import subprocess
+    xray.provision_configs("vpn.example.com", "https://www.openstreetmap.org/",
+                           "microsoft.com:443", private_key="PRIV")
+    old_ng = (paths / "xray_loopback.conf").read_text(encoding="utf-8")
+    import vwn.modules.sub as sub_mod
+    monkeypatch.setattr(sub_mod, "rebuild_all_sub_files", lambda *a, **k: 0)
+
+    def fake_run(cmd, *a, **kw):
+        if list(cmd) == ["nginx", "-t"]:
+            if kw.get("check"):
+                raise subprocess.CalledProcessError(1, cmd, "", "bad nginx")
+            return subprocess.CompletedProcess(cmd, 1, "", "bad nginx")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    monkeypatch.setattr(xray.shell, "run", fake_run)
+
+    with pytest.raises(RuntimeError, match="nginx config invalid"):
+        xray.update_xhttp_path("/new/path")
+    assert (paths / "xray_loopback.conf").read_text(encoding="utf-8") == old_ng
+
+
+def test_rebuild_regenerates_old_invalid_conf_values(paths, monkeypatch):
+    xray.provision_configs("vpn.example.com", "https://www.openstreetmap.org/",
+                           "microsoft.com:443", private_key="PRIV")
+    config.vwn_conf_set("XHTTP_PATH", "bad path;")
+    config.vwn_conf_set("WS_PATH", "bad path")
+    config.vwn_conf_set("STUB_URL", "https://a.com/x\n")
+    config.vwn_conf_set("REALITY_PORT", "garbage")
+    config.vwn_conf_set("GRPC_SERVICE", "/bad\n/")
+    import vwn.modules.sub as sub_mod
+    monkeypatch.setattr(sub_mod, "rebuild_all_sub_files", lambda *a, **k: 0)
+
+    xray.rebuild_configs()
+
+    assert config.vwn_conf_get("XHTTP_PATH").startswith("/v2/api/")
+    assert config.vwn_conf_get("WS_PATH").startswith("/v2/api/")
+    assert config.vwn_conf_get("STUB_URL") == "https://example.com/"
+    assert config.vwn_conf_get("REALITY_PORT") == "443"
+    assert config.vwn_conf_get("GRPC_SERVICE") == "grpc"
+    ng = (paths / "xray_loopback.conf").read_text(encoding="utf-8")
+    assert "proxy_pass https://example.com/" in ng
+
+
+def test_re_render_nginx_tolerates_old_invalid_conf(paths):
+    xray.provision_configs("vpn.example.com", "https://www.openstreetmap.org/",
+                           "microsoft.com:443", private_key="PRIV")
+    config.vwn_conf_set("STUB_URL", "https://a.com/x\n")
+    config.vwn_conf_set("XHTTP_PATH", "bad path;")
+    config.vwn_conf_set("WS_PATH", "bad ws")
+    xray._re_render_nginx()
+    ng = (paths / "xray_loopback.conf").read_text(encoding="utf-8")
+    assert "proxy_pass https://example.com/" in ng
+    assert "location ^~ /xhttp {" in ng
+    assert "connection_upgrade" not in ng
+
+
+# ── P3-3: REALITY_PUBKEY / REALITY_PORT / update_reality_port ──────
+
+def test_provision_with_private_key_derives_pubkey(paths, monkeypatch):
+    monkeypatch.setattr(xray, "derive_reality_public", lambda priv: "DERIVED")
+    xray.provision_configs("vpn.example.com", "https://www.openstreetmap.org/",
+                           "microsoft.com:443", private_key="PRIV")
+    assert config.vwn_conf_get("REALITY_PUBKEY") == "DERIVED"
+
+
+def test_provision_with_private_key_fails_without_pubkey(paths, monkeypatch):
+    monkeypatch.setattr(xray, "derive_reality_public", lambda priv: None)
+    with pytest.raises(RuntimeError, match="REALITY_PUBKEY"):
+        xray.provision_configs("vpn.example.com", "https://www.openstreetmap.org/",
+                               "microsoft.com:443", private_key="PRIV")
+    assert config.vwn_conf_get("REALITY_PUBKEY") != "unknown"
+
+
+def _rp_fake_run(calls, test_rc=0, restart_rc=0):
+    import subprocess
+
+    class out:
+        pass
+
+    def fake(cmd, *a, **kw):
+        calls.append(list(cmd))
+        cmd = list(cmd)
+        if cmd and cmd[0] == config.XRAY_BIN:
+            return subprocess.CompletedProcess(cmd, test_rc, "bad key" if test_rc else "", "")
+        if cmd[:2] == ["systemctl", "restart"]:
+            return subprocess.CompletedProcess(cmd, restart_rc, "", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    return fake
+
+
+def _reality_env(paths):
+    xray.provision_configs("vpn.example.com", "https://www.openstreetmap.org/",
+                           "microsoft.com:443", private_key="PRIV")
+    bin_path = paths / "xray-bin"
+    bin_path.write_text("bin")
+    return bin_path
+
+
+def test_update_reality_port_rejects_reserved_and_busy(paths, monkeypatch):
+    bin_path = _reality_env(paths)
+    monkeypatch.setattr(config, "XRAY_BIN", str(bin_path))
+    with pytest.raises(ValueError):
+        xray.update_reality_port(8443)
+    monkeypatch.setattr(xray.shell, "port_listening",
+                        lambda port, *a, **k: port == 8444)
+    with pytest.raises(RuntimeError, match="already in use"):
+        xray.update_reality_port(8444)
+
+
+def test_update_reality_port_rolls_back_on_xray_test_failure(paths, monkeypatch):
+    bin_path = _reality_env(paths)
+    monkeypatch.setattr(config, "XRAY_BIN", str(bin_path))
+    monkeypatch.setattr(xray.shell, "port_listening", lambda *a, **k: False)
+    calls = []
+    monkeypatch.setattr(xray.shell, "run", _rp_fake_run(calls, test_rc=1))
+    monkeypatch.setattr(xray.shell, "service_active", lambda svc: True)
+
+    with pytest.raises(RuntimeError, match="Xray config invalid"):
+        xray.update_reality_port(8444)
+    assert config.vwn_conf_get("REALITY_PORT") == "443"
+    rc = json.loads((paths / "xray" / "xray-reality.json").read_text(encoding="utf-8"))
+    assert rc["inbounds"][0]["port"] == 443
+    assert ["ufw", "allow", "8444/tcp"] in calls
+    assert ["ufw", "delete", "allow", "8444/tcp"] in calls
+
+
+def test_update_reality_port_rolls_back_on_restart_failure(paths, monkeypatch):
+    bin_path = _reality_env(paths)
+    monkeypatch.setattr(config, "XRAY_BIN", str(bin_path))
+    monkeypatch.setattr(xray.shell, "port_listening", lambda *a, **k: False)
+    calls = []
+    monkeypatch.setattr(xray.shell, "run", _rp_fake_run(calls, restart_rc=1))
+    monkeypatch.setattr(xray.shell, "service_active", lambda svc: False)
+
+    with pytest.raises(RuntimeError, match="не запустился"):
+        xray.update_reality_port(8444)
+    assert config.vwn_conf_get("REALITY_PORT") == "443"
+    rc = json.loads((paths / "xray" / "xray-reality.json").read_text(encoding="utf-8"))
+    assert rc["inbounds"][0]["port"] == 443
+    assert ["ufw", "delete", "allow", "8444/tcp"] in calls
+
+
+def test_update_reality_port_success(paths, monkeypatch):
+    bin_path = _reality_env(paths)
+    monkeypatch.setattr(config, "XRAY_BIN", str(bin_path))
+    monkeypatch.setattr(xray.shell, "port_listening", lambda *a, **k: False)
+    calls = []
+    monkeypatch.setattr(xray.shell, "run", _rp_fake_run(calls))
+    monkeypatch.setattr(xray.shell, "service_active", lambda svc: True)
+    import vwn.modules.sub as sub_mod
+    rebuilt = []
+    monkeypatch.setattr(sub_mod, "rebuild_all_sub_files",
+                        lambda *a, **k: rebuilt.append(1) or 0)
+
+    xray.update_reality_port(8444)
+    assert config.vwn_conf_get("REALITY_PORT") == "8444"
+    rc = json.loads((paths / "xray" / "xray-reality.json").read_text(encoding="utf-8"))
+    assert rc["inbounds"][0]["port"] == 8444
+    assert ["ufw", "allow", "8444/tcp"] in calls
+    assert ["ufw", "delete", "allow", "443/tcp"] in calls
+    assert rebuilt
+
+
+# ── P3-5: provision уважает DISABLED_PROTOCOLS для WS ──────────────
+
+def test_provision_ws_disabled_omits_ws_location_and_unit(paths):
+    config.vwn_conf_set("DISABLED_PROTOCOLS", "ws")
+    xray.provision_configs("vpn.example.com", "https://www.openstreetmap.org/",
+                           "microsoft.com:443", private_key="PRIV")
+    ng = (paths / "xray_loopback.conf").read_text(encoding="utf-8")
+    assert "connection_upgrade" not in ng
+    assert not (paths / "systemd" / "xray-ws.service").exists()

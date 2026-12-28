@@ -9,8 +9,19 @@ from vwn import __version__
 
 @click.group()
 @click.version_option(__version__, prog_name="vwn")
-def cli() -> None:
+@click.pass_context
+def cli(ctx) -> None:
     """VWNpy — управление Xray-стеком."""
+    if any(a in ("-h", "--help") for a in sys.argv[1:]):
+        return
+    if ctx.invoked_subcommand in ("open-80", "close-80", "cdn-watch",
+                                  "qr", "status", "report", "logs"):
+        return
+    from vwn.core import config
+
+    if not (config.vwn_conf_get("CORE_SWITCH_PENDING")
+            or config.vwn_conf_get("CORE_SWITCH_STAGE")):
+        return
     from vwn.cores import switch
 
     try:
@@ -42,8 +53,6 @@ def core_status():
     click.echo(f"Возможности: {', '.join(sorted(backend.capabilities))}")
     if "bt-rule" not in backend.capabilities:
         click.echo("Ограничение: нет правила BitTorrent (риск для публичного сервера)")
-    if "mptcp-in" not in backend.capabilities:
-        click.echo("Ограничение: MPTCP inbound не поддерживается")
     click.echo("Доступные:  " + ", ".join(registry.CORE_NAMES))
 
 
@@ -65,19 +74,17 @@ def core_list():
 def core_set(name):
     """Переключить активное ядро (xray/mihomo) с откатом при ошибке."""
     from vwn.core import config
-    from vwn.cores import registry
-
-    if name == config.core_name():
-        registry.get_core(name).rebuild(refresh_ip=True)
-        click.echo(f"Ядро {name} уже активно; конфиги пересобраны.")
-        return
     from vwn.cores import switch
 
+    same = name == config.core_name()
     try:
         switch.switch_to(name)
     except Exception as exc:
         raise click.ClickException(str(exc)) from exc
-    click.echo(f"Активное ядро: {name}.")
+    if same:
+        click.echo(f"Ядро {name} уже активно; конфиги пересобраны.")
+    else:
+        click.echo(f"Активное ядро: {name}.")
 
 
 
@@ -126,6 +133,8 @@ def core_update(version, check):
     """Обновить/установить активное ядро."""
     from vwn.cores import registry
 
+    import subprocess
+
     backend = registry.get_core()
     if check:
         if backend.name == "mihomo":
@@ -136,7 +145,10 @@ def core_update(version, check):
             from vwn.core import config
             click.echo(f"Установлена: {config.vwn_conf_get('XRAY_VERSION') or 'неизвестна'}")
         return
-    backend.install(version)
+    try:
+        backend.install(version)
+    except (RuntimeError, OSError, subprocess.CalledProcessError) as exc:
+        raise click.ClickException(str(exc)) from exc
     click.echo(f"Ядро {backend.name} установлено.")
 
 
@@ -145,7 +157,7 @@ def core_update(version, check):
 def install(args):
     """Установка VPN-стека (логика в vwn.install).
 
-    Все аргументы после подкоманды (--auto --domain ... ) прокидываются
+    Все аргументы после подкоманды (--domain ...) прокидываются
     в run_install как есть.
     """
     from vwn.install import run_install
@@ -192,110 +204,17 @@ def cdn_watch():
 
 @cli.command()
 @click.option("--type", default="reality", show_default=True,
-              help="Тип конфига: reality, grpc, xhttp, ws")
+              type=click.Choice(["reality", "grpc", "xhttp", "xhttp-cdn", "ws"]),
+              help="Тип конфига: reality, grpc, xhttp, xhttp-cdn, ws")
 def qr(type):
-    """Показать QR-код первого конфига (Reality, gRPC или XHTTP)."""
-    from vwn.core import config as vwn_cfg
+    """Показать QR-код первого конфига (Reality, gRPC, XHTTP, WS)."""
     from vwn.modules import sub
-    import subprocess
-
-    from vwn.modules.users import list_users, init_users_file, get_config_name
-    init_users_file()
-    users_list = list_users()
-    first = users_list[0] if users_list else {}
-    uuid = first.get("uuid") or vwn_cfg.vwn_conf_get("UUID")
-    label = first.get("label") or vwn_cfg.vwn_conf_get("USER_LABEL") or "default"
-    ip = vwn_cfg.vwn_conf_get("SERVER_IP")
-    domain = vwn_cfg.vwn_conf_get("DOMAIN")
-    pubkey = vwn_cfg.vwn_conf_get("REALITY_PUBKEY")
-    short_id = vwn_cfg.vwn_conf_get("SHORT_ID")
-    grpc_service = vwn_cfg.vwn_conf_get("GRPC_SERVICE")
-    grpc_mode = vwn_cfg.vwn_conf_get("GRPC_MODE") or "gun"
-    xhttp_path = vwn_cfg.vwn_conf_get("XHTTP_PATH")
-    xhttp_mode = vwn_cfg.vwn_conf_get("XHTTP_MODE") or "auto"
-    xhttp_cdn_mode = vwn_cfg.vwn_conf_get("XHTTP_CDN_MODE") or "auto"
-    from vwn.modules import xray as _xray
-    _ve = _xray.read_vless_encryption()
-    enc = _ve["encryption"] if _ve["enabled"] else "none"
-    if not all([uuid, ip, domain]):
-        click.echo("Конфиг не полный (запустите vwn install)", err=True)
-        return
-
-    dest_host = (vwn_cfg.vwn_conf_get("REALITY_DEST")
-                 or vwn_cfg.vwn_conf_get("DOMAIN")
-                 or "example.com").split(":")[0]
-
-    if type == "reality":
-        reality_mode = vwn_cfg.vwn_conf_get("REALITY_MODE") or "tcp"
-        xhttp_path_reality = vwn_cfg.vwn_conf_get("REALITY_XHTTP_PATH") or ""
-        xhttp_extra_mode = vwn_cfg.vwn_conf_get("REALITY_XHTTP_MODE") or "auto"
-        url = sub.generate_reality_url(uuid, ip, 443, short_id or "", dest_host, pubkey or "", get_config_name("Reality", label), mode=reality_mode, xhttp_path=xhttp_path_reality, xhttp_mode=xhttp_extra_mode, extra_json=sub._xhttp_client_extra_json())
-    elif type == "grpc":
-        if not grpc_service:
-            click.echo("gRPC не настроен (GRPC_SERVICE пуст) — выполните vwn rebuild", err=True)
-            return
-        from vwn.core import config as _c
-        connect_host = domain
-        try:
-            ch = open(_c.connect_host_file_path()).read().strip()
-            if ch:
-                connect_host = ch
-        except OSError:
-            pass
-        if connect_host == domain:
-            click.echo("gRPC публикуется только через CDN (CDN не включён)", err=True)
-            return
-        url = sub.generate_grpc_url(uuid, connect_host, 443, grpc_service, domain, get_config_name("gRPC", label), mode=grpc_mode, vless_encryption=enc)
-    elif type == "xhttp":
-        if not sub.xhttp_direct_enabled():
-            raise click.ClickException(
-                "XHTTP direct скрыт (XHTTP_DIRECT=off) — используйте --type xhttp-cdn"
-            )
-        url = sub.generate_xhttp_url(uuid, ip, 443, xhttp_path or "/xhttp", domain, get_config_name("XHTTP", label), mode=xhttp_mode, extra_json=sub._xhttp_client_extra_json(cdn=False), vless_encryption=enc)
-    elif type == "xhttp-cdn":
-        from vwn.core import config as _c
-        connect_host = domain
-        try:
-            ch = open(_c.connect_host_file_path()).read().strip()
-            if ch:
-                connect_host = ch
-        except OSError:
-            pass
-        if connect_host == domain:
-            click.echo("CDN не включён (connect_host == domain)", err=True)
-            return
-        url = sub.generate_xhttp_url(uuid, connect_host, 443, xhttp_path or "/xhttp", domain, get_config_name("XHTTP-CDN", label), mode=xhttp_cdn_mode or "auto", extra_json=sub._xhttp_client_extra_json(cdn=True), vless_encryption=enc)
-    elif type == "ws":
-        ws_path = vwn_cfg.vwn_conf_get("WS_PATH")
-        if not ws_path:
-            click.echo("WS не настроен (WS_PATH пуст) — выполните vwn rebuild", err=True)
-            return
-        from vwn.core import config as _c
-        connect_host = domain
-        try:
-            ch = open(_c.connect_host_file_path()).read().strip()
-            if ch:
-                connect_host = ch
-        except OSError:
-            pass
-        if connect_host == domain:
-            click.echo("WS публикуется только через CDN (CDN не включён)", err=True)
-            return
-        url = sub.generate_ws_url(uuid, connect_host, 443, ws_path, domain, get_config_name("WS", label), vless_encryption=enc)
-    else:
-        click.echo(f"Неизвестный тип: {type}", err=True)
-        return
 
     try:
-        r = subprocess.run(["qrencode", "-t", "ANSIUTF8"], input=url,
-                           capture_output=True, text=True)
-    except OSError:
-        r = None
-    if r is not None and r.returncode == 0 and r.stdout:
-        click.echo(r.stdout)
-    else:
-        click.echo(url)
-
+        url = sub.build_qr_url(type)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(sub.render_qr(url))
 
 @cli.command()
 @click.option("--domain", required=True, help="Домен сервера")
@@ -307,14 +226,22 @@ def provision(domain, stub, xhttp_mode):
     SNI Reality всегда равен домену (self-steal); отдельный reality-dest
     больше не используется.
     """
+    import subprocess
     from vwn.core import config as vwn_cfg
     from vwn.install import InstallOptions, _provision_core
-    _provision_core(InstallOptions(
-        domain=domain, stub=stub, core=vwn_cfg.core_name(),
-        xhttp_mode=xhttp_mode, preserve_existing=True,
-    ))
-    from vwn.modules.sub import rebuild_all_sub_files
-    rebuild_all_sub_files()
+    try:
+        _provision_core(InstallOptions(
+            domain=domain, stub=stub, core=vwn_cfg.core_name(),
+            xhttp_mode=xhttp_mode, preserve_existing=True,
+        ))
+        from vwn.modules.sub import rebuild_all_sub_files
+        rebuild_all_sub_files()
+        from vwn.core import shell
+        from vwn.cores import refresh
+        shell.nginx_reload()
+        refresh.restart_active_services()
+    except (RuntimeError, ValueError, OSError, subprocess.CalledProcessError) as exc:
+        raise click.ClickException(str(exc)) from exc
     click.echo("Конфиги записаны.")
 
 
@@ -333,7 +260,7 @@ def rebuild():
     was_ws = legacy_ws_present() if backend.name == "xray" else False
     try:
         backend.rebuild(refresh_ip=True)
-    except RuntimeError as exc:
+    except (RuntimeError, OSError, subprocess.CalledProcessError) as exc:
         click.echo(f"Ошибка: {exc}", err=True)
         sys.exit(1)
     subprocess.run(["systemctl", "daemon-reload"], check=False)
@@ -426,13 +353,13 @@ def update():
 @cli.command(name="update-xray")
 def update_xray():
     """Обновить Xray-core до последней версии."""
+    import subprocess
     from vwn.core.system import install_xray
     click.echo("Обновление Xray-core...")
-    install_xray()
-    import subprocess
-    from vwn.core import config
-    for svc in config.XRAY_SERVICES:
-        subprocess.run(["systemctl", "restart", svc], check=False)
+    try:
+        install_xray()
+    except (RuntimeError, OSError, subprocess.CalledProcessError) as exc:
+        raise click.ClickException(str(exc)) from exc
     click.echo("Готово.")
 
 
@@ -441,6 +368,7 @@ def update_xray():
 @click.option("--check", is_flag=True, help="Только показать версии")
 def update_mihomo(version, check):
     """Обновить mihomo до последней версии."""
+    import subprocess
     from vwn.core import config as vwn_cfg
     from vwn.cores import registry, versions
 
@@ -451,9 +379,12 @@ def update_mihomo(version, check):
         click.echo(f"Latest:      {latest}")
         return
     click.echo(f"Обновление mihomo: {versions.current_version()} → {target}")
-    versions.install_mihomo(target)
-    if vwn_cfg.core_name() == "mihomo":
-        registry.get_core("mihomo").rebuild(refresh_ip=False)
+    try:
+        versions.install_mihomo(target)
+        if vwn_cfg.core_name() == "mihomo":
+            registry.get_core("mihomo").rebuild(refresh_ip=False)
+    except (RuntimeError, OSError, subprocess.CalledProcessError) as exc:
+        raise click.ClickException(str(exc)) from exc
     click.echo("Готово.")
 
 
@@ -464,98 +395,57 @@ def update_nginx(version, check):
     """Обновить nginx (сборка из исходников nginx.org)."""
     from vwn.core import system
 
-    latest = version or system.latest_nginx_version()
+    import subprocess
+    try:
+        latest = version or system.latest_nginx_version()
+    except (RuntimeError, OSError, ValueError,
+            subprocess.CalledProcessError) as exc:
+        raise click.ClickException(str(exc)) from exc
     if check:
         cur = system.nginx_version()
         click.echo(f"Установлена: {'.'.join(map(str, cur)) if cur else 'нет'}")
         click.echo(f"Latest:      {latest}")
         return
     click.echo(f"Обновление nginx → {latest}")
+    import subprocess
     try:
         changed = system.update_nginx(latest)
-    except RuntimeError as exc:
-        raise click.ClickException(str(exc))
+    except (RuntimeError, OSError, subprocess.CalledProcessError) as exc:
+        raise click.ClickException(str(exc)) from exc
     click.echo("Готово." if changed else "Уже актуальная версия.")
-
-
-@cli.command(name="vless-enc")
-@click.argument("action", type=click.Choice(["on", "off"]))
-def vless_enc(action):
-    """Включить/выключить VLESS Encryption (mlkem768x25519plus)."""
-    from vwn.modules.xray import enable_vless_encryption, disable_vless_encryption
-    if action == "on":
-        enable_vless_encryption()
-    else:
-        disable_vless_encryption()
-    click.echo(f"VLESS Encryption: {action}")
 
 
 @cli.command()
 def backup():
     """Создать резервную копию конфигов."""
-    import os, subprocess, time
-    backup_dir = "/root/vwn_backups"
-    paths = [
-        "/usr/local/etc/xray", "/usr/local/etc/mihomo", "/etc/nginx/conf.d",
-        "/etc/nginx/cert", "/etc/cron.d/acme-renew", "/etc/cron.d/clear-logs",
-        "/etc/fail2ban/jail.local", "/etc/fail2ban/filter.d/nginx-probe.conf",
-        "/etc/systemd/system/xray-*.service", "/etc/systemd/system/mihomo-*.service",
-        "/usr/local/bin/xray", "/usr/local/bin/mihomo", "/usr/local/bin/mihomo.prev",
-        "/root/.cloudflare_api",
-    ]
-    exist = [p for p in paths if os.path.exists(p)]
-    if not exist:
-        click.echo("Нечего бэкапить."); return
-    os.makedirs(backup_dir, exist_ok=True)
-    ts = time.strftime("%Y%m%d_%H%M%S")
-    fname = f"vwn_{ts}.tar.gz"
-    r = subprocess.run(["tar", "-czf", f"{backup_dir}/{fname}"] + exist,
-                       capture_output=True, text=True)
-    if r.returncode == 0:
-        size = os.path.getsize(f"{backup_dir}/{fname}") // 1024
-        click.echo(f"Бэкап: {backup_dir}/{fname} ({size} KB)")
-    else:
-        click.echo(f"Ошибка: {r.stderr[:200]}")
+    import os
+    from vwn.modules import backup as backup_mod
+    ok, res = backup_mod.create_backup()
+    if not ok:
+        raise click.ClickException(res)
+    size = os.path.getsize(res) // 1024 if os.path.isfile(res) else 0
+    click.echo(f"Бэкап: {res} ({size} KB)")
 
 
 @cli.command()
 @click.argument("file", required=False)
 def restore(file):
     """Восстановить конфиги из бэкапа (последний или указанный)."""
-    import os, subprocess
-    from vwn.core import config
-    backup_dir = "/root/vwn_backups"
-    if not os.path.isdir(backup_dir):
-        click.echo("Нет бэкапов.")
-        return
-    files = sorted([f for f in os.listdir(backup_dir) if f.endswith(".tar.gz")],
-                   reverse=True)
+    from vwn.modules import backup as backup_mod
+    files = backup_mod.list_backups()
     if not files:
-        click.echo("Нет бэкапов.")
-        return
+        raise click.ClickException("Нет бэкапов.")
     if file:
         fname = file if file.endswith(".tar.gz") else file + ".tar.gz"
         if fname not in files:
-            click.echo(f"Файл {fname} не найден.")
-            return
+            raise click.ClickException(f"Файл {fname} не найден.")
     else:
         fname = files[0]
         click.echo(f"Использую последний: {fname}")
-    from vwn.cores import registry
-    for svc in list(registry.get_core().services) + [config.NGINX_SERVICE]:
-        subprocess.run(["systemctl", "stop", svc], capture_output=True)
-    r = subprocess.run(["tar", "-xzf", os.path.join(backup_dir, fname), "-C", "/"],
-                       capture_output=True, text=True)
-    if r.returncode == 0:
-        subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
-        warning = registry.sanitize()
-        if warning:
-            click.echo(warning)
-        for svc in list(registry.get_core().services) + [config.NGINX_SERVICE]:
-            subprocess.run(["systemctl", "restart", svc], capture_output=True)
-        click.echo("Восстановлено.")
-    else:
-        click.echo(f"Ошибка: {r.stderr[:200]}")
+    ok, msg = backup_mod.restore_backup(fname)
+    if not ok:
+        raise click.ClickException(msg)
+    click.echo(msg)
 
 
 @cli.command(name="open-80")
@@ -599,10 +489,11 @@ def vless_enc_status():
 @vless_enc.command(name="on")
 @click.option("--force-new-keys", is_flag=True, default=False)
 def vless_enc_on(force_new_keys):
+    import subprocess
     from vwn.modules import xray
     try:
         xray.enable_vless_encryption(force_new_keys=force_new_keys)
-    except RuntimeError as exc:
+    except (RuntimeError, OSError, subprocess.CalledProcessError) as exc:
         click.echo("Ошибка: %s" % exc, err=True)
         sys.exit(1)
     click.echo("VLESS Encryption включена.")

@@ -106,6 +106,8 @@ def test_xray_arch_tag():
 def test_parse_xray_version():
     assert _parse_xray_version('{"tag_name": "v25.3.1"}') == "v25.3.1"
     assert _parse_xray_version("no version") == ""
+    assert _parse_xray_version("[1, 2, 3]") == ""
+    assert _parse_xray_version('{"tag_name": null}') == ""
 
 
 def test_config_crud(tmp_path, monkeypatch):
@@ -178,3 +180,125 @@ def test_drop_zero_body_buffer(tmp_path):
 def test_drop_zero_body_buffer_missing_file(tmp_path):
     from vwn.core import system
     system._drop_zero_body_buffer(str(tmp_path / "nope.conf"))
+
+
+def test_shell_run_check_raises():
+    import subprocess
+    import sys
+    import pytest
+    from vwn.core import shell
+
+    with pytest.raises(subprocess.CalledProcessError) as exc:
+        shell.run([sys.executable, "-c", "import sys; sys.exit(3)"], check=True)
+    assert exc.value.returncode == 3
+
+
+def test_shell_run_default_does_not_raise():
+    import sys
+    from vwn.core import shell
+
+    r = shell.run([sys.executable, "-c", "import sys; sys.exit(3)"])
+    assert r.returncode == 3
+
+
+def test_config_cache_invalidated_on_write(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "XRAY_DIR", str(tmp_path))
+    config.vwn_conf_set("DOMAIN", "a.example.com")
+    assert config.vwn_conf_get("DOMAIN") == "a.example.com"
+    config.vwn_conf_set("DOMAIN", "b.example.com")
+    assert config.vwn_conf_get("DOMAIN") == "b.example.com"
+
+
+def test_config_cache_sees_external_change(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "XRAY_DIR", str(tmp_path))
+    config.vwn_conf_set("DOMAIN", "a.example.com")
+    assert config.vwn_conf_get("DOMAIN") == "a.example.com"
+    (tmp_path / "vwn.conf").write_text(
+        "DOMAIN=external.example.com\n", encoding="utf-8")
+    assert config.vwn_conf_get("DOMAIN") == "external.example.com"
+
+
+def test_config_missing_not_cached(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "XRAY_DIR", str(tmp_path))
+    assert config.vwn_conf_get("DOMAIN") is None
+    config.vwn_conf_set("DOMAIN", "late.example.com")
+    assert config.vwn_conf_get("DOMAIN") == "late.example.com"
+
+
+def test_config_cache_per_path(tmp_path, monkeypatch):
+    a, b = tmp_path / "a", tmp_path / "b"
+    monkeypatch.setattr(config, "XRAY_DIR", str(a))
+    config.vwn_conf_set("DOMAIN", "a.example.com")
+    monkeypatch.setattr(config, "XRAY_DIR", str(b))
+    config.vwn_conf_set("DOMAIN", "b.example.com")
+    assert config.vwn_conf_get("DOMAIN") == "b.example.com"
+    monkeypatch.setattr(config, "XRAY_DIR", str(a))
+    assert config.vwn_conf_get("DOMAIN") == "a.example.com"
+
+
+def test_config_bad_b64_returns_none(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "XRAY_DIR", str(tmp_path))
+    (tmp_path / "vwn.conf").write_text("TOKEN=@b64:abc\n", encoding="utf-8")
+    assert config.vwn_conf_get("TOKEN") is None
+
+
+def test_render_config_single_pass_and_atomic(tmp_path):
+    tpl = tmp_path / "t.txt"
+    tpl.write_text("a=__A__ b=__B__ c=__UNKNOWN__", encoding="utf-8")
+    out = tmp_path / "o.txt"
+    render_config(str(tpl), str(out), {"A": "__B__", "B": "value"})
+    assert out.read_text(encoding="utf-8") == "a=__B__ b=value c=__UNKNOWN__"
+    if os.name == "posix":
+        assert os.stat(out).st_mode & 0o777 == 0o600
+
+
+def test_validate_domain_punycode():
+    assert validate_domain("xn--bcher-kva.xn--p1ai") == "xn--bcher-kva.xn--p1ai"
+    import pytest
+    with pytest.raises(ValueError):
+        validate_domain("пример.рф")
+
+
+def test_validate_url_rejects_newline_semicolon():
+    import pytest
+    for bad in ("https://a.com/x\n", "https://a.com/x;", "https://a.com/x\ny"):
+        with pytest.raises(ValueError):
+            validate_url(bad)
+
+
+def test_services_active_single_call_and_parsing(monkeypatch):
+    from vwn.core import shell
+
+    calls = []
+
+    class R:
+        returncode = 3
+        stdout = "active\ninactive\nfailed\n"
+        stderr = ""
+
+    def fake_run(cmd, *a, **k):
+        calls.append((list(cmd), k))
+        return R()
+
+    monkeypatch.setattr(shell, "run", fake_run)
+    assert shell.services_active(["a.service", "b.service", "c.service"]) == {
+        "a.service": True, "b.service": False, "c.service": False,
+    }
+    assert len(calls) == 1
+    assert calls[0][0] == ["systemctl", "is-active", "a.service",
+                           "b.service", "c.service"]
+    assert calls[0][1].get("check") is False
+
+
+def test_services_active_short_output_and_empty(monkeypatch):
+    from vwn.core import shell
+
+    calls = []
+    monkeypatch.setattr(
+        shell, "run",
+        lambda cmd, *a, **k: calls.append(list(cmd)) or type(
+            "R", (), {"returncode": 110, "stdout": "active\n", "stderr": ""})(),
+    )
+    assert shell.services_active(["a", "b"]) == {"a": True, "b": False}
+    assert shell.services_active([]) == {}
+    assert len(calls) == 1

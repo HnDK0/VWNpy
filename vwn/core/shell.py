@@ -11,7 +11,7 @@ from typing import NoReturn
 from vwn.core.color import C, console, _err
 
 
-def run(cmd, *args, check: bool = True, capture: bool = False, **kw) -> subprocess.CompletedProcess:
+def run(cmd, *args, check: bool = False, capture: bool = False, **kw) -> subprocess.CompletedProcess:
     """Безопасный запуск внешней команды (список аргументов, без shell=True)."""
     if isinstance(cmd, str):
         cmd = shlex.split(cmd)
@@ -23,8 +23,8 @@ def run(cmd, *args, check: bool = True, capture: bool = False, **kw) -> subproce
         if capture and "stderr" not in kw:
             kw["stderr"] = subprocess.PIPE
         r = subprocess.run(cmd, text=True, **kw)
-        if r.returncode != 0 and capture and r.stderr:
-            _err.print(f"{C['red']}stderr: {r.stderr[:500]}{C['reset']}")
+        if check and r.returncode != 0:
+            raise subprocess.CalledProcessError(r.returncode, cmd, r.stdout, r.stderr)
         return r
     except FileNotFoundError as exc:
         if check:
@@ -42,6 +42,20 @@ def systemctl(action: str, service: str) -> bool:
 
 def service_active(service: str) -> bool:
     return run(["systemctl", "is-active", "--quiet", service], check=False).returncode == 0
+
+
+def services_active(names) -> dict[str, bool]:
+    """Статусы нескольких юнитов одним `systemctl is-active a b c`."""
+    names = list(names)
+    if not names:
+        return {}
+    r = run(["systemctl", "is-active", *names], capture=True, check=False)
+    lines = (r.stdout or "").splitlines()
+    result: dict[str, bool] = {}
+    for i, name in enumerate(names):
+        state = lines[i].strip() if i < len(lines) else ""
+        result[name] = state == "active"
+    return result
 
 
 def nginx_reload() -> None:
@@ -63,9 +77,12 @@ def run_task(desc: str, func, *args, **kw) -> bool:
     """Запустить func с индикатором >>> [ DONE ] / [ FAIL ]."""
     console.print(f"\n{C['yellow']}>>> {desc}{C['reset']}")
     try:
-        func(*args, **kw)
-    except Exception as exc:  # noqa: BLE001 — намерено ловим всё для индикации
+        result = func(*args, **kw)
+    except Exception as exc:  # намерено ловим всё для индикации
         console.print(f"[{C['red']} FAIL {C['reset']}] {desc}: {exc}")
+        return False
+    if result is False:
+        console.print(f"[{C['red']} FAIL {C['reset']}] {desc}: операция не выполнена")
         return False
     console.print(f"[{C['green']} DONE {C['reset']}] {desc}")
     return True

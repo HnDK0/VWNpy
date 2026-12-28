@@ -43,8 +43,7 @@ def setup_logrotate() -> None:
         "    compress\n    delaycompress\n    dateext\n"
         "    sharedscripts\n"
         "    postrotate\n"
-        "        systemctl kill -s USR1 xray || true\n"
-        "        systemctl kill -s USR1 xray-reality || true\n"
+        "        systemctl try-restart xray-reality xray-grpc xray-xhttp xray-ws >/dev/null 2>&1 || true\n"
         "    endscript\n"
         "}\n\n"
         "/var/log/nginx/*.log {\n"
@@ -70,8 +69,8 @@ def logrotate_status() -> bool:
 
 def setup_ssl_cron() -> None:
     cron = (
-        "# SSL auto-renew — every 35 days at 03:00\n"
-        "0 3 */35 * * root "
+        "# SSL auto-renew — daily at 03:00 (acme.sh renews only when due)\n"
+        "0 3 * * * root "
         "/root/.acme.sh/acme.sh --cron --home /root/.acme.sh "
         "--pre-hook \"/usr/local/bin/vwn open-80\" "
         "--post-hook \"/usr/local/bin/vwn close-80\" "

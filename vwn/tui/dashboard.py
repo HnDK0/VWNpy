@@ -4,9 +4,9 @@ import datetime
 
 from rich.panel import Panel
 
-from vwn.core import config
+from vwn.core import config, shell
 from vwn.core.color import console
-from vwn.tui.helpers import cert_days, onoff, service_status, sub_status
+from vwn.tui.helpers import b, cert_days, onoff, sub_status
 
 
 def dashboard() -> None:
@@ -22,12 +22,21 @@ def dashboard() -> None:
     now = datetime.datetime.now().strftime("%d.%m.%Y %H:%M")
     lines: list[str] = []
 
+    core = config.core_name()
+    core_ver = config.vwn_conf_get(
+        "MIHOMO_VERSION" if core == "mihomo" else "XRAY_VERSION") or "версия неизвестна"
+    lines.append(f"[bold]Ядро:[/]        [cyan]{core}[/] ({core_ver})")
+
     from vwn.cores import registry
     names = [f"{s}.service" for s in registry.get_core().services]
-    svcs = [service_status(s) for s in names + ["nginx.service"]]
+    display = names + ["nginx.service"]
+    extra = ["psiphon.service", "tor.service", "fail2ban.service",
+             "vwn-cdn-watch.timer"]
+    states = shell.services_active(display + extra)
+    svcs = [b(states.get(s, False), s.replace(".service", "")) for s in display]
     lines.append(f"[bold]Протоколы:[/]    {'  '.join(svcs)}")
 
-    cdn = _cdn_status()
+    cdn = _cdn_status(watcher=states.get("vwn-cdn-watch.timer", False))
     dmode = cdn["mode"]
     cdn_info = f"[bright_green]{dmode}[/]"
     if cdn["ip"]:
@@ -53,8 +62,8 @@ def dashboard() -> None:
     ws = onoff(warp["active"])
     if warp["active"] and warp["method"]:
         ws += f" | {warp['method']}"
-    ps = _ps_status()
-    ts = _tor_status()
+    ps = _ps_status(active=states.get("psiphon.service", False))
+    ts = _tor_status(active=states.get("tor.service", False))
     rs = _relay_status()
     ps_s = onoff(ps["active"])
     ts_s = onoff(ts["active"])
@@ -62,8 +71,8 @@ def dashboard() -> None:
     lines.append(f"[bold]Туннели:[/]     WARP: {ws}    Psiphon: {ps_s}    Tor: {ts_s}    Relay: {rs_s}")
 
     bbr = bbr_status()
-    f2b = fail2ban_status()
-    wj = webjail_status()
+    f2b = fail2ban_status(active=states.get("fail2ban.service", False))
+    wj = webjail_status(active=states.get("fail2ban.service", False))
     ipv6 = ipv6_status()
     cpu = cpu_guard_status()
     bbr_s = onoff(bbr["enabled"]) + f"({bbr['algo']})"

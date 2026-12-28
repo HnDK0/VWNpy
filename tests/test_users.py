@@ -212,6 +212,68 @@ def test_get_active_modes_warp_method_tags(tmp_path, monkeypatch):
     assert "\u2601\ufe0f" in suffix  # WARP cloud emoji
 
 
+def test_get_active_modes_without_grpc_uses_other_config_no_http(tmp_path, monkeypatch):
+    import urllib.request
+    monkeypatch.setattr(config, "XRAY_DIR", str(tmp_path))
+    (tmp_path / "xray-reality.json").write_text(json.dumps({
+        "routing": {"rules": [
+            {"type": "field", "port": "0-65535", "outboundTag": "warp-native"},
+        ]}
+    }), encoding="utf-8")
+    monkeypatch.setattr(
+        urllib.request, "urlopen",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("WARP не должен ходить в сеть")),
+    )
+    suffix = users.get_active_modes_suffix()
+    assert "\u2601\ufe0f" in suffix
+
+
+def test_get_active_modes_reads_relay_json_not_relay_conf(tmp_path, monkeypatch):
+    import urllib.request
+    monkeypatch.setattr(config, "XRAY_DIR", str(tmp_path))
+    (tmp_path / "grpc.json").write_text(json.dumps({
+        "routing": {"rules": [
+            {"type": "field", "port": "0-65535", "outboundTag": "relay"},
+        ]}
+    }), encoding="utf-8")
+    (tmp_path / "relay.json").write_text(json.dumps({
+        "host": "relay.example.com", "port": 443,
+    }), encoding="utf-8")
+    (tmp_path / "relay.conf").write_text("RELAY_HOST=old.example.com\n", encoding="utf-8")
+    urls = []
+
+    class Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return b"DE"
+
+    def fake_urlopen(url, timeout=0):
+        urls.append(url)
+        return Resp()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    suffix = users.get_active_modes_suffix()
+    assert "\U0001f309" in suffix
+    assert users._country_code_to_flag("DE") in suffix
+    assert len(urls) == 1 and "relay.example.com" in urls[0]
+
+
+def test_get_config_name_uses_given_flag_modes_without_loading(conf, monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("не должно вызываться при переданных flag/modes")
+
+    monkeypatch.setattr(users, "get_cached_flag", boom)
+    monkeypatch.setattr(users, "get_active_modes_suffix", boom)
+    name = users.get_config_name("Reality", "u", flag="FL", modes=" M",
+                                 reality_mode="xhttp")
+    assert name == "FL VL-Reality-XHTTP | u FL M"
+
+
 # ── get_config_name ────────────────────────────────────────
 
 def test_get_config_name_grpc(conf, monkeypatch):
@@ -334,22 +396,12 @@ def test_list_users_extra_parts_ignored(tmp_path, monkeypatch):
 
 # ── uuid/label/token helpers ───────────────────────────────
 
-def test_line_helpers_invalid(conf, tmp_path):
+def test_list_users_line_fields(conf, tmp_path):
     users.init_users_file()
-    assert users._uuid_by_line(0) == ""
-    assert users._uuid_by_line(99) == ""
-    assert users._label_by_line(99) == ""
-    assert users._token_by_line(99) == ""
-
-
-def test_line_helpers_valid(conf, tmp_path):
-    users.init_users_file()
-    uuid = users._uuid_by_line(1)
-    label = users._label_by_line(1)
-    token = users._token_by_line(1)
-    assert uuid == "550e8400-e29b-41d4-a716-446655440000"
-    assert label.startswith("default_")
-    assert len(token) == 32
+    u = users.list_users()[0]
+    assert u["uuid"] == "550e8400-e29b-41d4-a716-446655440000"
+    assert u["label"].startswith("default_")
+    assert len(u["token"]) == 32
 
 
 # ── users_count ────────────────────────────────────────────
@@ -683,3 +735,143 @@ def test_write_lines_no_partial_writes(tmp_path):
     users._write_lines(p, ["final"])
     with open(p) as f:
         assert f.read().strip() == "final"
+
+
+def test_read_json_broken_returns_none(tmp_path):
+    p = tmp_path / "bad.json"
+    p.write_text("{not json", encoding="utf-8")
+    assert users._read_json(str(p)) is None
+
+
+def test_write_json_xray_perms(tmp_path, monkeypatch):
+    xdir = tmp_path / "xray"
+    monkeypatch.setattr(config, "XRAY_DIR", str(xdir))
+    p = xdir / "grpc.json"
+    users._write_json(str(p), {"x": 1})
+    if os.name == "posix":
+        assert os.stat(p).st_mode & 0o777 == 0o640
+
+
+def test_write_json_private_perms(tmp_path):
+    p = tmp_path / "relay.json"
+    users._write_json(str(p), {"x": 1})
+    if os.name == "posix":
+        assert os.stat(p).st_mode & 0o777 == 0o600
+
+
+def test_apply_empty_existing_users_file_clears_clients(conf, tmp_path, monkeypatch):
+    os.makedirs(str(tmp_path / "xray"), exist_ok=True)
+    grpc = str(tmp_path / "xray" / "grpc.json")
+    with open(grpc, "w") as f:
+        json.dump({"inbounds": [{"settings": {"clients": [
+            {"id": "old", "email": "old"}]}}]}, f)
+    users_file = tmp_path / "users.conf"
+    users_file.write_text("", encoding="utf-8")
+    monkeypatch.setattr(users, "USERS_FILE", str(users_file))
+    monkeypatch.setattr(users.shell, "run", lambda *a, **k: type(
+        "R", (), {"returncode": 0, "stdout": "", "stderr": ""})())
+    monkeypatch.setattr("vwn.modules.sub.get_disabled_protocols", lambda: set())
+
+    users.apply_users_to_configs()
+
+    with open(grpc) as f:
+        cfg = json.load(f)
+    assert cfg["inbounds"][0]["settings"]["clients"] == []
+
+
+def test_mihomo_apply_users_empty_triggers_refresh(monkeypatch):
+    from vwn.cores.mihomo import MihomoBackend
+    calls = []
+    monkeypatch.setattr(MihomoBackend, "refresh",
+                        lambda self, restart=True: calls.append(restart))
+    MihomoBackend().apply_users([])
+    assert calls == [True]
+
+
+def test_apply_users_restart_flag(tmp_path, monkeypatch):
+    monkeypatch.setattr(users, "USERS_FILE", str(tmp_path / "xray" / "users.conf"))
+    (tmp_path / "xray").mkdir()
+    (tmp_path / "xray" / "users.conf").write_text("", encoding="utf-8")
+    calls = []
+    monkeypatch.setattr("vwn.cores.refresh.restart_active_services",
+                        lambda: calls.append(1))
+
+    users.apply_users_to_configs(restart=False)
+    assert calls == []
+    users.apply_users_to_configs()
+    assert calls == [1]
+
+
+# ── Валидация label (P1-2/P1-3/P2-2) ─────────────────────────────
+
+def test_add_user_rejects_cyrillic_label(conf, tmp_path):
+    users.init_users_file()
+    with pytest.raises(ValueError):
+        users.add_user("Иван")
+    assert users.users_count() == 1
+
+
+@pytest.mark.parametrize("bad", ["a\nb", "a\rb", "a\x00b", "\tname"])
+def test_add_user_rejects_control_chars(conf, tmp_path, bad):
+    users.init_users_file()
+    with pytest.raises(ValueError):
+        users.add_user(bad)
+    assert users.users_count() == 1
+
+
+def test_add_user_normalizes_and_detects_safe_label_collision(conf, tmp_path):
+    users.init_users_file()
+    r = users.add_user("Hello World!")
+    assert r["label"] == "HelloWorld"
+    r2 = users.add_user("ab")
+    assert r2["label"] == "ab"
+    with pytest.raises(ValueError):
+        users.add_user("a b")  # safe_label => "ab", уже занят
+
+
+def test_remove_user_works_for_legacy_cyrillic_label(conf, tmp_path):
+    users.init_users_file()
+    p = str(tmp_path / "users.conf")
+    users._write_lines(p, ["uuid-1|Иван|tok123"])
+    subdir = tmp_path / "sub"
+    subdir.mkdir(exist_ok=True)
+    legacy = subdir / "_tok123.txt"
+    legacy.write_text("x")
+    assert users.remove_user(1)
+    assert users.users_count() == 0
+    assert not legacy.exists()
+
+
+def test_rename_user_invalid_new_label_keeps_old_sub_files(conf, tmp_path, monkeypatch):
+    monkeypatch.setattr(users, "apply_users_to_configs", lambda *a, **k: None)
+    import vwn.modules.sub as sub_mod
+    monkeypatch.setattr(sub_mod, "build_user_sub_file", lambda *a, **k: None)
+    users.init_users_file()
+    users.add_user("oldname")
+    subdir = tmp_path / "sub"
+    subdir.mkdir(exist_ok=True)
+    oldf = subdir / "oldname_tok.txt"
+    oldf.write_text("old")
+    assert not users.rename_user(2, "Иван")
+    assert oldf.exists()
+    assert users.list_users()[1]["label"] == "oldname"
+
+
+def test_rename_user_collision_rejected(conf, tmp_path, monkeypatch):
+    monkeypatch.setattr(users, "apply_users_to_configs", lambda *a, **k: None)
+    import vwn.modules.sub as sub_mod
+    monkeypatch.setattr(sub_mod, "build_user_sub_file", lambda *a, **k: None)
+    users.init_users_file()
+    users.add_user("first")
+    users.add_user("second")
+    assert not users.rename_user(3, "first")
+    assert users.list_users()[2]["label"] == "second"
+
+
+def test_rename_legacy_cyrillic_label_to_valid(conf, tmp_path, monkeypatch):
+    monkeypatch.setattr(users, "apply_users_to_configs", lambda *a, **k: None)
+    import vwn.modules.sub as sub_mod
+    monkeypatch.setattr(sub_mod, "build_user_sub_file", lambda *a, **k: None)
+    users._write_lines(users.USERS_FILE, ["uuid-1|Иван|tok"])
+    assert users.rename_user(1, "ivan")
+    assert users.list_users()[0]["label"] == "ivan"

@@ -53,9 +53,10 @@ def _cert_info() -> str:
             if l.startswith("notAfter="): dates.append(l.split("=", 1)[1])
         cn = subject.split("=")[-1] if "=" in subject else subject
         ca = "LE" if "Let's Encrypt" in issuer else issuer.split("=")[-1] if "=" in issuer else issuer[:20]
-        expire = datetime.datetime.strptime(dates[-1], "%b %d %H:%M:%S %Y %Z") if dates else None
-        days = (expire - datetime.datetime.now()).days if expire else -1
-        if expire and days <= 0:
+        expire = datetime.datetime.strptime(dates[-1], "%b %d %H:%M:%S %Y %Z").replace(
+            tzinfo=datetime.timezone.utc) if dates else None
+        days = (expire - datetime.datetime.now(datetime.timezone.utc)).days if expire else -1
+        if expire and days < 0:
             expiry_str = _fail(f"EXPIRED ({-days}d ago)")
         elif expire and days < 15:
             expiry_str = _warn(f"{days}d left")
@@ -121,9 +122,12 @@ def _diag_network() -> None:
             console.print(f"  DNS: {_warn(domain)} -> {dns_ip} (server: {server_ip})")
         else:
             console.print(f"  DNS: {_fail(domain)} (unresolved)")
+    ss_out = ""
+    r = shell.run(["ss", "-tlnp"], capture=True, check=False, timeout=5)
+    if r is not None:
+        ss_out = r.stdout or ""
     for port, label in [(443, "HTTPS"), (80, "HTTP")]:
-        r = shell.run(["ss", "-tlnp"], capture=True, check=False, timeout=5)
-        if f":{port} " in (r.stdout or ""):
+        if f":{port} " in ss_out:
             console.print(f"  Port {port} ({label}): {_ok('LISTEN')}")
         else:
             console.print(f"  Port {port} ({label}): {_fail('NOT LISTEN')}")
@@ -200,7 +204,9 @@ def _diag_transports() -> None:
     if not domain:
         console.print(f"  {_skip('нет DOMAIN — пропуск')}")
         return
-    port = str(config.NGINX_LOOPBACK_PORT)
+    from vwn.modules.sub import get_disabled_protocols
+    disabled = get_disabled_protocols()
+    port = str(443 if "reality" in disabled else config.NGINX_LOOPBACK_PORT)
     svc = config.vwn_conf_get("GRPC_SERVICE") or ""
     xh = config.vwn_conf_get("XHTTP_PATH") or "/xhttp"
     resolve = f"{domain}:{port}:127.0.0.1"
@@ -208,10 +214,16 @@ def _diag_transports() -> None:
     from vwn.cores import registry
     core_name = registry.get_core().name
     cc_path = "/proc/sys/net/ipv4/tcp_available_congestion_control"
-    cc = open(cc_path).read().split() if os.path.exists(cc_path) else []
+    cc = []
+    if os.path.exists(cc_path):
+        with open(cc_path) as fh:
+            cc = fh.read().split()
     if core_name == "xray":
         rp = os.path.join(config.XRAY_DIR, "xray-reality.json")
-        rcfg = open(rp).read() if os.path.exists(rp) else ""
+        rcfg = ""
+        if os.path.exists(rp):
+            with open(rp) as fh:
+                rcfg = fh.read()
         if '"tcpCongestion"' in rcfg and "bbr" not in cc:
             console.print(f"  BBR: {_fail('в конфиге есть, в ядре нет', '→ vwn rebuild')}")
         else:
@@ -225,8 +237,6 @@ def _diag_transports() -> None:
                       check=False, capture=True, timeout=12)
         return (r.stdout or "").strip()
 
-    from vwn.modules.sub import get_disabled_protocols
-    disabled = get_disabled_protocols()
     ve = config.vwn_conf_get("VLESS_DECRYPTION") or "none"
     ve_on = ve and ve != "none"
 

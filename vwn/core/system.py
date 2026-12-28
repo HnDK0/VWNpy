@@ -1,5 +1,7 @@
 """Системные утилиты: ОС, пакеты, swap, DNS, сеть."""
 
+import ipaddress
+import json
 import os
 import platform
 import re
@@ -51,24 +53,40 @@ def _pm() -> tuple:
     return name, _PM[name]
 
 
-def install_package(pkg: str) -> bool:
+def install_packages(pkgs) -> bool:
+    """Установить список пакетов: проверка всех + один apt-get install."""
+    pkgs = list(pkgs)
+    if not pkgs:
+        return True
     name, pm = _pm()
     # Headless-серверы: не лезть в интерактивные debconf-диалоги (kernel upgrade и т.п.)
-    env = {"DEBIAN_FRONTEND": "noninteractive"} if name == "apt" else None
-    if name == "apt" and _apt_installed(pkg):
-        print(f"  {pkg}... SKIP")
+    env = None
+    if name == "apt":
+        env = os.environ.copy()
+        env["DEBIAN_FRONTEND"] = "noninteractive"
+    missing = []
+    for pkg in pkgs:
+        if name == "apt" and _apt_installed(pkg):
+            print(f"  {pkg}... SKIP")
+        else:
+            missing.append(pkg)
+    if not missing:
         return True
-    print(f"  {pkg}... ", end="", flush=True)
+    print(f"  {', '.join(missing)}... ", end="", flush=True)
     try:
-        shell.run(pm["install"] + [pkg], env=env)
+        shell.run(pm["install"] + missing, env=env, check=True)
         print("OK")
         return True
     except Exception:
         print("RETRY")
         shell.run(pm["update"], check=False, env=env)
-        shell.run(pm["install"] + [pkg], env=env)
+        shell.run(pm["install"] + missing, env=env, check=True)
         print("OK (retry)")
         return True
+
+
+def install_package(pkg: str) -> bool:
+    return install_packages([pkg])
 
 
 def _apt_installed(pkg: str) -> bool:
@@ -336,8 +354,14 @@ def _xray_arch_tag(arch: str) -> str:
 
 
 def _parse_xray_version(text: str) -> str:
-    try: return __import__("json").loads(text).get("tag_name", "")
-    except: return ""
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    tag = data.get("tag_name", "")
+    return tag if isinstance(tag, str) else ""
 
 
 def _create_xray_user() -> None:
@@ -348,20 +372,44 @@ def _create_xray_user() -> None:
 
 
 MMDB_FILE = "/usr/local/share/GeoLite2-Country.mmdb"
+XRAY_GEO_DIR = "/usr/local/share/xray"
 
 def _install_geo_databases() -> None:
     """Скачать geoip.dat/geosite.dat + GeoLite2-Country.mmdb."""
-    os.makedirs("/usr/local/share/xray", exist_ok=True)
+    os.makedirs(XRAY_GEO_DIR, exist_ok=True)
     base = "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download"
     for dat in ("geoip.dat", "geosite.dat"):
-        shell.run(["curl", "-fL", "--connect-timeout", "15", "--retry", "2",
-                   f"{base}/{dat}", "-o", f"/usr/local/share/xray/{dat}"],
-                  check=False)
+        dest = f"{XRAY_GEO_DIR}/{dat}"
+        cmd = ["curl", "-fL", "--connect-timeout", "15", "--retry", "2"]
+        if os.path.isfile(dest) and os.path.getsize(dest) > 0:
+            # Условный запрос: не скачивать заново, если файл актуален.
+            cmd += ["-z", dest]
+        cmd += [f"{base}/{dat}", "-o", dest]
+        r = shell.run(cmd, capture=True, check=False)
+        if r.returncode != 0:
+            print(f"warn: не удалось обновить {dat}: "
+                  f"{(r.stderr or r.stdout or '').strip()[:200]}")
     if not os.path.isfile(MMDB_FILE):
         os.makedirs(os.path.dirname(MMDB_FILE), exist_ok=True)
-        shell.run(["curl", "-fL", "--connect-timeout", "15", "--retry", "2",
-                   "https://github.com/P3TERX/GeoLite.mmdb/raw/download/GeoLite2-Country.mmdb",
-                   "-o", MMDB_FILE], check=False)
+        r = shell.run(["curl", "-fL", "--connect-timeout", "15", "--retry", "2",
+                       "https://github.com/P3TERX/GeoLite.mmdb/raw/download/GeoLite2-Country.mmdb",
+                       "-o", MMDB_FILE], capture=True, check=False)
+        if r.returncode != 0:
+            print(f"warn: не удалось скачать GeoLite2-Country.mmdb: "
+                  f"{(r.stderr or r.stdout or '').strip()[:200]}")
+
+
+def _xray_service_units() -> list[str]:
+    """Юниты активных протоколов xray; пусто, если активно другое ядро."""
+    if config.core_name() != "xray":
+        return []
+    from vwn.cores import registry
+    active = set(registry.active_services(registry.get_core("xray")))
+    return [
+        svc for svc in config.XRAY_SERVICES
+        if svc in active
+        and os.path.isfile(os.path.join(config.SYSTEMD_DIR, svc + ".service"))
+    ]
 
 
 def install_xray(version: "str | None" = None) -> None:
@@ -373,9 +421,8 @@ def install_xray(version: "str | None" = None) -> None:
     """
     _create_xray_user()
     # Остановить работающие экземпляры перед заменой бинаря (иначе ETXTBSY)
-    for _svc in config.XRAY_SERVICES:
-        if os.path.isfile(os.path.join(config.SYSTEMD_DIR, _svc + ".service")):
-            shell.run(["systemctl", "stop", _svc], check=False)
+    for _svc in _xray_service_units():
+        shell.run(["systemctl", "stop", _svc], check=False)
 
     tag = _xray_arch_tag(platform.machine())
     if not tag:
@@ -414,10 +461,11 @@ def install_xray(version: "str | None" = None) -> None:
     installed = version or (match.group(1) if match else "")
     if installed:
         config.vwn_conf_set("XRAY_VERSION", installed)
-    # Перезапустить юниты, чтобы подхватить новый бинарь
-    for _svc in config.XRAY_SERVICES:
-        if os.path.isfile(os.path.join(config.SYSTEMD_DIR, _svc + ".service")):
-            shell.run(["systemctl", "daemon-reload"], check=False)
+    # Перезапустить юниты активного xray, чтобы подхватить новый бинарь
+    units = _xray_service_units()
+    if units:
+        shell.run(["systemctl", "daemon-reload"], check=False)
+        for _svc in units:
             shell.run(["systemctl", "restart", _svc], check=False)
     # geo-базы качаем всегда (idempotent; нужны для routing)
     _install_geo_databases()
@@ -527,9 +575,27 @@ def dns_status() -> dict:
     }
 
 
+def _valid_dns(value: str, version: int) -> str:
+    """Вернуть нормализованный IP нужного семейства либо пустую строку."""
+    value = (value or "").strip()
+    if not value:
+        return ""
+    try:
+        addr = ipaddress.ip_address(value)
+    except ValueError:
+        return ""
+    return str(addr) if addr.version == version else ""
+
+
 def dns_set(preset: str = "", v4_primary: str = "", v4_fallback: str = "",
             v6_primary: str = "", v6_fallback: str = "") -> None:
     """Сохранить выбор DNS в vwn.conf и сбросить marker для переконфигурации."""
+    for value, version, name in ((v4_primary, 4, "v4_primary"),
+                                 (v4_fallback, 4, "v4_fallback"),
+                                 (v6_primary, 6, "v6_primary"),
+                                 (v6_fallback, 6, "v6_fallback")):
+        if value and not _valid_dns(value, version):
+            raise ValueError(f"Некорректный DNS ({name}): {value!r}")
     from vwn.core import config
     config.vwn_conf_set("DNS_PRESET", preset)
     config.vwn_conf_set("DNS_V4_PRIMARY", v4_primary)
@@ -554,27 +620,32 @@ def _test_dns_latency(dns: str, timeout: int = 3) -> float:
 
 def _pick_best_dns() -> tuple[list[str], list[str]]:
     """Протестировать кандидатов, вернуть (ipv4_list, ipv6_list) по скорости."""
-    # IPv4
-    v4_results = []
-    for preset_data in _DNS_PRESETS.values():
-        for dns in preset_data["v4"]:
-            ms = _test_dns_latency(dns, timeout=2)
-            if ms < 9999:
-                v4_results.append((dns, ms))
-    v4_results.sort(key=lambda x: x[1])
+    v4_candidates = [dns for preset_data in _DNS_PRESETS.values()
+                     for dns in preset_data["v4"]]
+    v6_candidates = [dns for preset_data in _DNS_PRESETS.values()
+                     for dns in preset_data["v6"]]
+    candidates = ([("v4", d) for d in v4_candidates]
+                  + [("v6", d) for d in v6_candidates])
+
+    def measure(item):
+        family, dns = item
+        return family, dns, _test_dns_latency(dns, timeout=2)
+
+    workers = min(10, len(candidates)) or 1
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        measured = list(ex.map(measure, candidates))
+
+    v4_results = sorted([(dns, ms) for family, dns, ms in measured
+                         if family == "v4" and ms < 9999],
+                        key=lambda x: x[1])
     v4_best = [dns for dns, _ in v4_results[:2]]
     if len(v4_best) < 2:
         v4_best = ["1.1.1.1", "9.9.9.9"]
 
-    # IPv6
-    v6_best = []
-    for preset_data in _DNS_PRESETS.values():
-        for dns in preset_data["v6"]:
-            ms = _test_dns_latency(dns, timeout=2)
-            if ms < 9999:
-                v6_best.append((dns, ms))
-    v6_best.sort(key=lambda x: x[1])
-    v6_best = [dns for dns, _ in v6_best[:2]]
+    v6_results = sorted([(dns, ms) for family, dns, ms in measured
+                         if family == "v6" and ms < 9999],
+                        key=lambda x: x[1])
+    v6_best = [dns for dns, _ in v6_results[:2]]
 
     return v4_best, v6_best
 
@@ -610,10 +681,13 @@ def setup_system_dns() -> None:
 
     # Проверить пользовательские настройки из vwn.conf
     st = dns_status()
-    if st["v4"][0]:
-        # Пользователь выбрал DNS — используем его
-        primary_v4, fallback_v4 = st["v4"]
-        primary_v6, fallback_v6 = st["v6"]
+    primary_v4 = _valid_dns(st["v4"][0], 4)
+    fallback_v4 = _valid_dns(st["v4"][1], 4)
+    primary_v6 = _valid_dns(st["v6"][0], 6)
+    fallback_v6 = _valid_dns(st["v6"][1], 6)
+    if primary_v4:
+        # Пользователь выбрал DNS — используем его (битые легаси-значения отброшены)
+        pass
     else:
         # Автоподбор по скорости
         v4_list, v6_list = _pick_best_dns()
@@ -679,11 +753,25 @@ def get_server_ip() -> str:
         except Exception:
             return None
 
-    with concurrent.futures.ThreadPoolExecutor() as ex:
-        for ip in ex.map(fetch, urls):
-            if ip and re.match(r"^\d+\.\d+\.\d+\.\d+$", ip) \
-                    and not re.match(r"^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)", ip):
-                return ip
+    def valid_ip(ip: "str | None") -> bool:
+        return bool(ip and re.match(r"^\d+\.\d+\.\d+\.\d+$", ip)
+                    and not re.match(r"^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)", ip))
+
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=len(urls))
+    try:
+        futures = [executor.submit(fetch, u) for u in urls]
+        try:
+            for fut in concurrent.futures.as_completed(futures, timeout=4):
+                try:
+                    ip = fut.result()
+                except Exception:
+                    continue
+                if valid_ip(ip):
+                    return ip
+        except concurrent.futures.TimeoutError:
+            pass
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
     # Фоллбэк: локальный маршрут
     try:
         return subprocess.run(

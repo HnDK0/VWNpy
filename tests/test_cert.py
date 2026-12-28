@@ -47,3 +47,11 @@ def test_preflight_ok(monkeypatch):
     monkeypatch.setattr(system, "identify_os", lambda: "apt")
     monkeypatch.setattr(system.shell, "is_root", lambda: True)
     assert system.preflight() is True
+
+
+def test_cert_rejects_bad_domain(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "CERT_DIR", str(tmp_path / "cert"))
+    with pytest.raises(ValueError):
+        cert.provision_cert("bad domain", "self")
+    with pytest.raises(ValueError):
+        cert.provision_cert("bad domain", "bogus")

@@ -1,91 +1,473 @@
 import subprocess
 
+import pytest
+
+from vwn.core import config
 from vwn.cores import switch
 
 
 class FakeBackend:
-    def __init__(self, name, services):
+    def __init__(self, name, services, rebuild_error=None):
         self.name = name
-        self.services = services
+        self.services = tuple(services)
+        self.rebuilt = []
+        self.rebuild_error = rebuild_error
 
     def available(self):
         return True
 
     def rebuild(self, refresh_ip=False):
-        self.rebuilt = True
+        if self.rebuild_error is not None:
+            raise self.rebuild_error
+        self.rebuilt.append(refresh_ip)
 
-    def write_units(self, include_ws=True):
+    def write_units(self, include_ws=None):
         return []
 
     def install(self, version=None):
         pass
 
 
-def test_switch_sets_core_before_rebuild_and_starts_target(monkeypatch):
-    state = {"core": "xray"}
+def _setup(monkeypatch, old, new, *, service_active=None, port_listening=None):
+    values = {"CORE": old.name}
     events = []
-    old = FakeBackend("xray", ("xray-reality",))
-    new = FakeBackend("mihomo", ("mihomo-reality",))
+    calls = []
+    backends = {old.name: old, new.name: new}
+    clock = {"t": 0.0}
+
+    def monotonic():
+        return clock["t"]
+
+    def sleep(d):
+        clock["t"] += d
 
     def get_core(name=None):
-        return new if (name or state["core"]) == "mihomo" else old
+        return backends[name or values["CORE"]]
+
+    def conf_get(key):
+        return values.get(key)
+
+    def conf_set(key, value):
+        values[key] = value
+        events.append(("conf", key, value))
+
+    def conf_del(key):
+        values.pop(key, None)
+        events.append(("conf_del", key))
+
+    def run(cmd, *a, **k):
+        events.append(tuple(cmd))
+        calls.append((list(cmd), dict(k)))
+        return None
+
+    if service_active is None:
+        service_active = lambda svc: True
+    if port_listening is None:
+        port_listening = lambda port, *a, **k: any(
+            e[:2] == ("systemctl", "start") for e in events)
 
     monkeypatch.setattr(switch.registry, "get_core", get_core)
-    monkeypatch.setattr(switch.config, "core_name", lambda: state["core"])
-    monkeypatch.setattr(switch.config, "vwn_conf_set",
-                        lambda k, v: state.__setitem__("core", v) if k == "CORE" else None)
-    monkeypatch.setattr(switch.config, "vwn_conf_del", lambda k: None)
+    monkeypatch.setattr(switch.config, "core_name", lambda: values["CORE"])
+    monkeypatch.setattr(switch.config, "vwn_conf_get", conf_get)
+    monkeypatch.setattr(switch.config, "vwn_conf_set", conf_set)
+    monkeypatch.setattr(switch.config, "vwn_conf_del", conf_del)
     monkeypatch.setattr(switch.keystore, "migrate_from_xray_configs", lambda: None)
-    monkeypatch.setattr(switch.time, "sleep", lambda *_: None)
-    monkeypatch.setattr(switch.shell, "service_active", lambda svc: True)
-    monkeypatch.setattr(switch.shell, "run",
-                        lambda *a, **k: events.append(tuple(a[0]) if a else ()))
+    monkeypatch.setattr(switch.keystore, "repair_reality_pubkey", lambda: None)
+    monkeypatch.setattr(switch, "_backup_core", lambda old: None)
+    monkeypatch.setattr(switch, "ensure_guard_unit", lambda: None)
+    monkeypatch.setattr(switch.time, "monotonic", monotonic)
+    monkeypatch.setattr(switch.time, "sleep", sleep)
+    monkeypatch.setattr(switch.shell, "run", run)
+    monkeypatch.setattr(switch.shell, "service_active", service_active)
+    monkeypatch.setattr(switch.shell, "port_listening", port_listening)
+    return {"values": values, "events": events, "calls": calls, "clock": clock}
 
-    orig_rebuild = new.rebuild
+
+def test_switch_commits_after_health_gate_and_batches(monkeypatch):
+    old = FakeBackend("xray", ("xray-reality", "xray-grpc"))
+    new = FakeBackend("mihomo", ("mihomo-reality",))
+    env = _setup(monkeypatch, old, new)
+    seen = {}
+
     def rebuild(refresh_ip=False):
-        assert state["core"] == "mihomo"
-        orig_rebuild(refresh_ip)
+        seen["core_during_rebuild"] = env["values"]["CORE"]
+        new.rebuilt.append(refresh_ip)
+
     monkeypatch.setattr(new, "rebuild", rebuild)
 
     switch.switch_to("mihomo")
-    assert state["core"] == "mihomo"
-    assert new.rebuilt is True
-    assert ("systemctl", "start", "mihomo-reality") in events
+
+    events = env["events"]
+    calls = env["calls"]
+    assert seen["core_during_rebuild"] == "mihomo"
+    assert env["values"]["CORE"] == "mihomo"
+    assert "CORE_SWITCH_PENDING" not in env["values"]
+    assert "CORE_SWITCH_FROM" not in env["values"]
+    assert "CORE_SWITCH_STAGE" not in env["values"]
+    assert new.rebuilt == [False]
     assert ("systemctl", "daemon-reload") in events
-    assert events.index(("systemctl", "restart", "nginx")) < events.index(
-        ("systemctl", "start", "mihomo-reality")
-    )
+    assert ("systemctl", "stop", "xray-reality", "xray-grpc",
+            "mihomo-reality") in events
+    assert ("systemctl", "restart", "nginx") in events
+    assert ("systemctl", "start", "mihomo-reality") in events
+    assert ("systemctl", "enable", "mihomo-reality") in events
+    assert ("systemctl", "disable", "xray-reality", "xray-grpc") in events
+    nginx_t = [i for i, (cmd, _) in enumerate(calls) if cmd == ["nginx", "-t"]]
+    assert nginx_t
+    assert calls[nginx_t[0]][1]["check"] is True
+    # порядок: старт target → enable target → stage → disable old → CORE=target
+    i_nginx_t = events.index(("nginx", "-t"))
+    i_nginx_restart = events.index(("systemctl", "restart", "nginx"))
+    i_start = events.index(("systemctl", "start", "mihomo-reality"))
+    i_enable = events.index(("systemctl", "enable", "mihomo-reality"))
+    i_stage = events.index(("conf", "CORE_SWITCH_STAGE", "started"))
+    i_disable = events.index(("systemctl", "disable", "xray-reality", "xray-grpc"))
+    i_core = events.index(("conf", "CORE", "mihomo"), i_disable)
+    i_clear = events.index(("conf_del", "CORE_SWITCH_PENDING"))
+    assert i_nginx_t < i_nginx_restart < i_start
+    assert i_start < i_enable < i_stage < i_disable < i_core < i_clear
+    # старый core в успешном пути не перезапускается
+    assert ("systemctl", "start", "xray-reality") not in events
 
 
 def test_switch_rolls_back_when_target_service_fails(monkeypatch):
-    state = {"core": "xray"}
+    old = FakeBackend("xray", ("xray-reality",))
+    new = FakeBackend("mihomo", ("mihomo-reality",))
+    env = _setup(monkeypatch, old, new, service_active=lambda svc: False)
+
+    with pytest.raises(RuntimeError, match="откат"):
+        switch.switch_to("mihomo")
+
+    events = env["events"]
+    assert env["values"]["CORE"] == "xray"
+    assert old.rebuilt == [False]
+    assert ("systemctl", "start", "xray-reality") in events
+    assert ("systemctl", "disable", "mihomo-reality") in events
+    assert ("systemctl", "enable", "mihomo-reality") not in events
+    assert "CORE_SWITCH_PENDING" not in env["values"]
+    assert "CORE_SWITCH_STAGE" not in env["values"]
+
+
+def test_switch_stops_stale_target_services_and_waits_for_ports(monkeypatch):
+    old = FakeBackend("xray", ("xray-reality", "xray-grpc"))
+    new = FakeBackend("mihomo", ("mihomo-reality", "mihomo-grpc"))
+    probes = []
     events = []
+
+    def port_listening(port, *a, **k):
+        probes.append(port)
+        if any(e[:2] == ("systemctl", "start") for e in events):
+            return True
+        return len(probes) == 1
+
+    env = _setup(monkeypatch, old, new, port_listening=port_listening)
+    events = env["events"]
+
+    switch.switch_to("mihomo")
+
+    assert ("systemctl", "stop", "xray-reality", "xray-grpc",
+            "mihomo-reality", "mihomo-grpc") in events
+    assert probes
+    assert env["events"].index(("systemctl", "start", "mihomo-reality")) > \
+        env["events"].index(("systemctl", "restart", "nginx"))
+
+
+def test_switch_restores_old_when_ports_stay_busy(monkeypatch):
+    old = FakeBackend("xray", ("xray-reality",))
+    new = FakeBackend("mihomo", ("mihomo-reality",))
+    env = _setup(monkeypatch, old, new)
+    monkeypatch.setattr(switch, "_wait_ports_free", lambda services: [443])
+
+    with pytest.raises(RuntimeError, match="Порты не освободились"):
+        switch.switch_to("mihomo")
+
+    events = env["events"]
+    assert env["values"]["CORE"] == "xray"
+    assert ("systemctl", "start", "mihomo-reality") not in events
+    assert ("systemctl", "disable", "mihomo-reality") in events
+    assert ("systemctl", "start", "xray-reality") in events
+    assert "CORE_SWITCH_PENDING" not in env["values"]
+
+
+def test_switch_restores_old_when_units_fail(monkeypatch):
     old = FakeBackend("xray", ("xray-reality",))
     new = FakeBackend("mihomo", ("mihomo-reality",))
 
-    def get_core(name=None):
-        return new if (name or state["core"]) == "mihomo" else old
+    def fail_units(include_ws=None):
+        raise OSError("read-only /etc/systemd/system")
 
-    monkeypatch.setattr(switch.registry, "get_core", get_core)
-    monkeypatch.setattr(switch.config, "core_name", lambda: state["core"])
-    monkeypatch.setattr(switch.config, "vwn_conf_set",
-                        lambda k, v: state.__setitem__("core", v) if k == "CORE" else None)
-    monkeypatch.setattr(switch.config, "vwn_conf_del", lambda k: None)
-    monkeypatch.setattr(switch.keystore, "migrate_from_xray_configs", lambda: None)
-    monkeypatch.setattr(switch.time, "sleep", lambda *_: None)
-    monkeypatch.setattr(switch.shell, "service_active", lambda svc: False)
-    monkeypatch.setattr(switch.shell, "run",
-                        lambda *a, **k: events.append(tuple(a[0]) if a else ()))
+    env = _setup(monkeypatch, old, new)
+    monkeypatch.setattr(new, "write_units", fail_units)
 
-    try:
+    with pytest.raises(OSError):
         switch.switch_to("mihomo")
-    except RuntimeError as exc:
-        assert "откат" in str(exc)
-    else:
-        raise AssertionError("должен быть откат")
-    assert state["core"] == "xray"
-    assert old.rebuilt is True
+
+    events = env["events"]
+    assert env["values"]["CORE"] == "xray"
+    assert old.rebuilt == [False]
+    assert ("systemctl", "disable", "mihomo-reality") in events
+    assert not any(e[:2] == ("systemctl", "start") and e[2] == "mihomo-reality"
+                   for e in events)
+    assert "CORE_SWITCH_PENDING" not in env["values"]
+
+
+def test_switch_exception_mid_phase_rolls_back_with_disable(monkeypatch):
+    old = FakeBackend("xray", ("xray-reality",))
+    new = FakeBackend("mihomo", ("mihomo-reality", "mihomo-grpc"))
+    env = _setup(monkeypatch, old, new)
+
+    def boom(services):
+        raise RuntimeError("boom mid phase")
+
+    monkeypatch.setattr(switch, "_wait_ports_free", boom)
+
+    with pytest.raises(RuntimeError, match="boom mid phase"):
+        switch.switch_to("mihomo")
+
+    events = env["events"]
+    assert env["values"]["CORE"] == "xray"
+    assert old.rebuilt == [False]
+    assert ("systemctl", "stop", "mihomo-reality", "mihomo-grpc") in events
+    assert ("systemctl", "disable", "mihomo-reality", "mihomo-grpc") in events
     assert ("systemctl", "start", "xray-reality") in events
+    assert "CORE_SWITCH_PENDING" not in env["values"]
+
+
+def test_switch_nginx_t_failure_rolls_back_and_restores_conf(tmp_path, monkeypatch):
+    old = FakeBackend("xray", ("xray-reality",))
+    new = FakeBackend("mihomo", ("mihomo-reality",))
+    conf = tmp_path / "xray.conf"
+    conf.write_text("old-nginx-conf", encoding="utf-8")
+    monkeypatch.setattr(config, "NGINX_LOOPBACK_CONF", str(conf))
+
+    def write_units(include_ws=None):
+        conf.write_text("broken-nginx-conf", encoding="utf-8")
+        return []
+
+    new.write_units = write_units
+    env = _setup(monkeypatch, old, new)
+    base_run = switch.shell.run
+    remaining = {"fail": 1}
+
+    def run(cmd, *a, **k):
+        result = base_run(cmd, *a, **k)
+        if list(cmd) == ["nginx", "-t"] and remaining["fail"]:
+            remaining["fail"] -= 1
+            raise subprocess.CalledProcessError(1, cmd, stderr="bad nginx")
+        return result
+
+    monkeypatch.setattr(switch.shell, "run", run)
+
+    with pytest.raises(RuntimeError, match="nginx -t"):
+        switch.switch_to("mihomo")
+
+    assert conf.read_text(encoding="utf-8") == "old-nginx-conf"
+    assert env["values"]["CORE"] == "xray"
+    assert old.rebuilt == [False]
+    assert ("systemctl", "disable", "mihomo-reality") in env["events"]
+    assert "CORE_SWITCH_PENDING" not in env["values"]
+
+
+def test_switch_propagates_old_rebuild_error(monkeypatch):
+    old = FakeBackend("xray", ("xray-reality",),
+                      rebuild_error=RuntimeError("old rebuild boom"))
+    new = FakeBackend("mihomo", ("mihomo-reality",))
+    env = _setup(monkeypatch, old, new)
+    monkeypatch.setattr(switch, "_wait_ports_free", lambda services: [443])
+
+    with pytest.raises(RuntimeError, match="old rebuild boom"):
+        switch.switch_to("mihomo")
+
+    assert ("systemctl", "disable", "mihomo-reality") in env["events"]
+    # откат не удался — PENDING сохраняется, чтобы recover повторил его позже
+    assert env["values"].get("CORE_SWITCH_PENDING") == "mihomo"
+
+
+def test_recover_pending_stage_started_target_active_completes(monkeypatch):
+    old = FakeBackend("xray", ("xray-reality", "xray-grpc"))
+    new = FakeBackend("mihomo", ("mihomo-reality", "mihomo-grpc"))
+    env = _setup(monkeypatch, old, new,
+                 service_active=lambda svc: svc.startswith("mihomo-"))
+    env["values"].update({
+        "CORE_SWITCH_PENDING": "mihomo",
+        "CORE_SWITCH_FROM": "xray",
+        "CORE_SWITCH_STAGE": "started",
+    })
+
+    switch.recover_pending()
+
+    events = env["events"]
+    assert env["values"]["CORE"] == "mihomo"
+    assert old.rebuilt == []
+    assert ("systemctl", "stop", "xray-reality", "xray-grpc") in events
+    assert ("systemctl", "disable", "xray-reality", "xray-grpc") in events
+    assert not any(e[:2] == ("systemctl", "start") for e in events)
+    assert "CORE_SWITCH_PENDING" not in env["values"]
+    assert "CORE_SWITCH_FROM" not in env["values"]
+    assert "CORE_SWITCH_STAGE" not in env["values"]
+
+
+def test_recover_pending_stage_started_inactive_rolls_back(monkeypatch):
+    old = FakeBackend("xray", ("xray-reality",))
+    new = FakeBackend("mihomo", ("mihomo-reality",))
+    env = _setup(monkeypatch, old, new, service_active=lambda svc: False)
+    env["values"].update({
+        "CORE_SWITCH_PENDING": "mihomo",
+        "CORE_SWITCH_FROM": "xray",
+        "CORE_SWITCH_STAGE": "started",
+    })
+
+    switch.recover_pending()
+
+    events = env["events"]
+    assert env["values"]["CORE"] == "xray"
+    assert old.rebuilt == [False]
+    assert ("systemctl", "disable", "mihomo-reality") in events
+    assert ("systemctl", "start", "xray-reality") in events
+    assert "CORE_SWITCH_PENDING" not in env["values"]
+    assert "CORE_SWITCH_STAGE" not in env["values"]
+
+
+def test_recover_pending_without_stage_rolls_back_even_if_active(monkeypatch):
+    old = FakeBackend("xray", ("xray-reality",))
+    new = FakeBackend("mihomo", ("mihomo-reality", "mihomo-grpc"))
+    env = _setup(monkeypatch, old, new,
+                 service_active=lambda svc: svc == "mihomo-reality")
+    env["values"].update({
+        "CORE": "mihomo",
+        "CORE_SWITCH_PENDING": "mihomo",
+        "CORE_SWITCH_FROM": "xray",
+    })
+
+    switch.recover_pending()
+
+    assert env["values"]["CORE"] == "xray"
+    assert old.rebuilt == [False]
+    assert ("systemctl", "disable", "mihomo-reality", "mihomo-grpc") in env["events"]
+    assert "CORE_SWITCH_PENDING" not in env["values"]
+
+
+def test_recover_pending_stage_started_partial_active_rolls_back(monkeypatch):
+    old = FakeBackend("xray", ("xray-reality",))
+    new = FakeBackend("mihomo", ("mihomo-reality", "mihomo-grpc"))
+    env = _setup(monkeypatch, old, new,
+                 service_active=lambda svc: svc == "mihomo-reality")
+    env["values"].update({
+        "CORE_SWITCH_PENDING": "mihomo",
+        "CORE_SWITCH_FROM": "xray",
+        "CORE_SWITCH_STAGE": "started",
+    })
+
+    switch.recover_pending()
+
+    assert env["values"]["CORE"] == "xray"
+    assert old.rebuilt == [False]
+    assert "CORE_SWITCH_PENDING" not in env["values"]
+
+
+def test_recover_pending_noop_without_marker(monkeypatch):
+    old = FakeBackend("xray", ("xray-reality",))
+    new = FakeBackend("mihomo", ("mihomo-reality",))
+    env = _setup(monkeypatch, old, new)
+
+    switch.recover_pending()
+
+    assert env["events"] == []
+    assert old.rebuilt == []
+    assert env["values"]["CORE"] == "xray"
+
+
+def test_same_core_switch_rebuilds_reloads_nginx_and_restarts(monkeypatch):
+    old = FakeBackend("xray", ("xray-reality",))
+    new = FakeBackend("mihomo", ("mihomo-reality",))
+    env = _setup(monkeypatch, old, new)
+    restarts = []
+    monkeypatch.setattr("vwn.cores.refresh.restart_active_services",
+                        lambda: restarts.append(1))
+
+    switch.switch_to("xray")
+
+    events = env["events"]
+    assert old.rebuilt == [True]
+    assert restarts == [1]
+    assert ("nginx", "-t") in events
+    assert ("systemctl", "reload", "nginx") in events
+    nginx_t = env["calls"][[c for c, _ in env["calls"]].index(["nginx", "-t"])]
+    assert nginx_t[1]["check"] is True
+    assert events.index(("nginx", "-t")) < events.index(
+        ("systemctl", "reload", "nginx"))
+    assert "CORE_SWITCH_PENDING" not in env["values"]
+
+
+def test_wait_services_ready_polls_until_active(monkeypatch):
+    clock = {"t": 0.0}
+    sleeps = []
+    state = {"calls": 0}
+    ports = []
+
+    def service_active(svc):
+        state["calls"] += 1
+        return state["calls"] >= 3
+
+    monkeypatch.setattr(switch.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(switch.time, "sleep",
+                        lambda d: (sleeps.append(d), clock.__setitem__("t", clock["t"] + d)))
+    monkeypatch.setattr(switch.config, "vwn_conf_get", lambda key: None)
+    monkeypatch.setattr(switch.shell, "service_active", service_active)
+    monkeypatch.setattr(switch.shell, "port_listening",
+                        lambda port, *a, **k: ports.append(port) or True)
+
+    switch._wait_services_ready(("xray-reality",), timeout=5)
+
+    assert state["calls"] == 3
+    assert len(sleeps) == 2
+    assert ports == [443]
+
+
+def test_wait_services_ready_times_out_when_never_active(monkeypatch):
+    clock = {"t": 0.0}
+    ports = []
+
+    monkeypatch.setattr(switch.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(switch.time, "sleep",
+                        lambda d: clock.__setitem__("t", clock["t"] + d))
+    monkeypatch.setattr(switch.config, "vwn_conf_get", lambda key: None)
+    monkeypatch.setattr(switch.shell, "service_active", lambda svc: False)
+    monkeypatch.setattr(switch.shell, "port_listening",
+                        lambda port, *a, **k: ports.append(port) or True)
+
+    switch._wait_services_ready(("xray-reality",), timeout=1)
+
+    assert clock["t"] >= 1
+    assert ports == []
+
+
+def test_ensure_guard_unit_skips_when_unchanged(tmp_path, monkeypatch):
+    sd = tmp_path / "systemd"
+    monkeypatch.setattr(config, "SYSTEMD_DIR", str(sd))
+    monkeypatch.setattr(switch.os, "geteuid", lambda: 0)
+    calls = []
+    monkeypatch.setattr(switch.shell, "run",
+                        lambda cmd, *a, **k: calls.append(list(cmd)))
+    monkeypatch.setattr(switch, "_units_reload",
+                        lambda: calls.append(["systemctl", "daemon-reload"]))
+
+    switch.ensure_guard_unit()
+    unit = sd / "vwn-core-guard.service"
+    assert unit.is_file()
+    assert ["systemctl", "daemon-reload"] in calls
+    assert ["systemctl", "enable", "vwn-core-guard.service"] in calls
+
+    calls.clear()
+    switch.ensure_guard_unit()
+    assert calls == []
+
+    unit.write_text("stale", encoding="utf-8")
+    calls.clear()
+    switch.ensure_guard_unit()
+    assert ["systemctl", "daemon-reload"] in calls
+    assert ["systemctl", "enable", "vwn-core-guard.service"] in calls
+    assert "core recover" in unit.read_text(encoding="utf-8")
 
 
 def test_reality_tls_probe_closes_stdin(monkeypatch):
@@ -93,9 +475,11 @@ def test_reality_tls_probe_closes_stdin(monkeypatch):
 
     class R:
         returncode = 0
+
     def fake_run(cmd, **kw):
         calls.append((cmd, kw))
         return R()
+
     monkeypatch.setattr(switch.config, "vwn_conf_get",
                         lambda key: "vpn.example.com" if key == "DOMAIN" else None)
     monkeypatch.setattr(switch.shell, "run", fake_run)
@@ -103,167 +487,33 @@ def test_reality_tls_probe_closes_stdin(monkeypatch):
     assert calls[0][1]["stdin"] is subprocess.DEVNULL
 
 
-def test_switch_blocks_mihomo_when_mptcp_on(monkeypatch):
-    old = FakeBackend("xray", ("xray-reality",))
-    new = FakeBackend("mihomo", ("mihomo-reality",))
-    monkeypatch.setattr(switch.registry, "get_core",
-                        lambda name=None: new if (name or "xray") == "mihomo" else old)
-    monkeypatch.setattr(switch.config, "vwn_conf_get",
-                        lambda key: "on" if key == "MPTCP" else None)
-
-    try:
-        switch.switch_to("mihomo")
-    except RuntimeError as exc:
-        assert "MPTCP" in str(exc)
-    else:
-        raise AssertionError("mihomo должен блокироваться при MPTCP=on")
-
-
-def test_recover_pending_does_not_accept_partial_start(monkeypatch):
-    state = {"core": "mihomo"}
-    values = {"CORE_SWITCH_PENDING": "mihomo", "CORE_SWITCH_FROM": "xray"}
-    old = FakeBackend("xray", ("xray-reality",))
-    new = FakeBackend("mihomo", ("mihomo-reality", "mihomo-grpc"))
-    monkeypatch.setattr(switch.registry, "get_core",
-                        lambda name=None: new if (name or state["core"]) == "mihomo" else old)
-    monkeypatch.setattr(switch.config, "vwn_conf_get", lambda k: values.get(k))
-    monkeypatch.setattr(switch.config, "vwn_conf_set",
-                        lambda k, v: state.__setitem__("core", v) if k == "CORE" else None)
-    monkeypatch.setattr(switch.config, "vwn_conf_del", lambda k: values.pop(k, None))
-    monkeypatch.setattr(switch.shell, "service_active",
-                        lambda svc: svc == "mihomo-reality")
-    monkeypatch.setattr(switch.shell, "run", lambda *a, **k: None)
-    switch.recover_pending()
-    assert state["core"] == "xray"
-    assert old.rebuilt is True
-
-
-def test_recover_pending_restores_old(monkeypatch):
-    state = {"core": "mihomo"}
-    values = {"CORE_SWITCH_PENDING": "mihomo", "CORE_SWITCH_FROM": "xray"}
-    events = []
-    old = FakeBackend("xray", ("xray-reality",))
-    new = FakeBackend("mihomo", ("mihomo-reality",))
-
-    def get_core(name=None):
-        return new if (name or state["core"]) == "mihomo" else old
-
-    monkeypatch.setattr(switch.registry, "get_core", get_core)
-    monkeypatch.setattr(switch.config, "vwn_conf_get", lambda k: values.get(k))
-    monkeypatch.setattr(switch.config, "vwn_conf_set",
-                        lambda k, v: state.__setitem__("core", v) if k == "CORE" else None)
-    monkeypatch.setattr(switch.config, "vwn_conf_del",
-                        lambda k: values.pop(k, None))
-    monkeypatch.setattr(switch.shell, "service_active", lambda svc: False)
-    monkeypatch.setattr(switch.shell, "run",
-                        lambda *a, **k: events.append(tuple(a[0]) if a else ()))
-
-    switch.recover_pending()
-    assert state["core"] == "xray"
-    assert old.rebuilt is True
-    assert "CORE_SWITCH_PENDING" not in values
-    assert ("systemctl", "start", "xray-reality") in events
-
-
-def test_switch_stops_stale_target_services_and_waits_for_ports(monkeypatch):
-    state = {"core": "xray"}
-    events = []
-    probes = []
-
-    old = FakeBackend("xray", ("xray-reality", "xray-grpc"))
-    new = FakeBackend("mihomo", ("mihomo-reality", "mihomo-grpc"))
-
-    def get_core(name=None):
-        return new if (name or state["core"]) == "mihomo" else old
-
-    monkeypatch.setattr(switch.registry, "get_core", get_core)
-    monkeypatch.setattr(switch.config, "core_name", lambda: state["core"])
-    monkeypatch.setattr(switch.config, "vwn_conf_set",
-                        lambda k, v: state.__setitem__("core", v) if k == "CORE" else None)
-    monkeypatch.setattr(switch.config, "vwn_conf_del", lambda k: None)
-    monkeypatch.setattr(switch.keystore, "migrate_from_xray_configs", lambda: None)
-    monkeypatch.setattr(switch.time, "sleep", lambda *_: None)
-    monkeypatch.setattr(switch.shell, "service_active", lambda svc: True)
-    monkeypatch.setattr(switch.shell, "run",
-                        lambda *a, **k: events.append(tuple(a[0]) if a else ()))
-
-    def port_listening(port, timeout=2):
-        probes.append(port)
-        return len(probes) == 1
-
-    monkeypatch.setattr(switch.shell, "port_listening", port_listening)
-
-    switch.switch_to("mihomo")
-
-    assert ("systemctl", "stop", "xray-grpc") in events
-    assert ("systemctl", "stop", "mihomo-grpc") in events
-    assert probes
-    assert events.index(("systemctl", "start", "mihomo-reality")) > events.index(
-        ("systemctl", "restart", "nginx")
+def test_port_listening_uses_socket(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        switch.shell, "port_listening",
+        lambda port, *a, **k: calls.append(port) or False,
     )
+    assert switch._port_listening(50001) is False
+    assert calls == [50001]
 
 
-def test_switch_restores_old_when_ports_stay_busy(monkeypatch):
-    state = {"core": "xray"}
-    events = []
-    old = FakeBackend("xray", ("xray-reality",))
-    new = FakeBackend("mihomo", ("mihomo-reality",))
+def test_systemctl_units_falls_back_when_batch_fails(monkeypatch):
+    calls = []
 
-    def get_core(name=None):
-        return new if (name or state["core"]) == "mihomo" else old
+    def run(cmd, *a, **k):
+        calls.append(list(cmd))
 
-    monkeypatch.setattr(switch.registry, "get_core", get_core)
-    monkeypatch.setattr(switch.config, "core_name", lambda: state["core"])
-    monkeypatch.setattr(switch.config, "vwn_conf_set",
-                        lambda k, v: state.__setitem__("core", v) if k == "CORE" else None)
-    monkeypatch.setattr(switch.config, "vwn_conf_del", lambda k: None)
-    monkeypatch.setattr(switch.keystore, "migrate_from_xray_configs", lambda: None)
-    monkeypatch.setattr(switch.shell, "service_active", lambda svc: True)
-    monkeypatch.setattr(switch.shell, "run",
-                        lambda *a, **k: events.append(tuple(a[0]) if a else ()))
-    monkeypatch.setattr(switch, "_wait_ports_free", lambda services: [443])
+        class R:
+            returncode = 1 if len(cmd) > 3 else 0
 
-    try:
-        switch.switch_to("mihomo")
-    except RuntimeError as exc:
-        assert "Порты не освободились" in str(exc)
-    else:
-        raise AssertionError("должен быть откат при занятых портах")
-    assert state["core"] == "xray"
-    assert not any(e[:3] == ("systemctl", "start", "mihomo-reality") for e in events)
-    assert ("systemctl", "start", "xray-reality") in events
+        return R()
 
+    monkeypatch.setattr(switch.shell, "run", run)
 
-def test_switch_restores_old_when_units_fail(monkeypatch):
-    state = {"core": "xray"}
-    events = []
-    old = FakeBackend("xray", ("xray-reality",))
-    new = FakeBackend("mihomo", ("mihomo-reality",))
+    switch._disable_services(("xray-reality", "xray-ws"))
 
-    def get_core(name=None):
-        return new if (name or state["core"]) == "mihomo" else old
-
-    def fail_units(include_ws=True):
-        raise OSError("read-only /etc/systemd/system")
-
-    monkeypatch.setattr(switch.registry, "get_core", get_core)
-    monkeypatch.setattr(switch.config, "core_name", lambda: state["core"])
-    monkeypatch.setattr(switch.config, "vwn_conf_set",
-                        lambda k, v: state.__setitem__("core", v) if k == "CORE" else None)
-    monkeypatch.setattr(switch.config, "vwn_conf_del", lambda k: None)
-    monkeypatch.setattr(switch.keystore, "migrate_from_xray_configs", lambda: None)
-    monkeypatch.setattr(switch.shell, "service_active", lambda svc: True)
-    monkeypatch.setattr(switch.shell, "run",
-                        lambda *a, **k: events.append(tuple(a[0]) if a else ()))
-    monkeypatch.setattr(new, "write_units", fail_units)
-
-    try:
-        switch.switch_to("mihomo")
-    except OSError:
-        pass
-    else:
-        raise AssertionError("должна быть ошибка записи unit")
-    assert state["core"] == "xray"
-    assert old.rebuilt is True
-    assert not any(e[:2] == ("systemctl", "start") and e[2] == "mihomo-reality"
-                   for e in events)
+    assert calls == [
+        ["systemctl", "disable", "xray-reality", "xray-ws"],
+        ["systemctl", "disable", "xray-reality"],
+        ["systemctl", "disable", "xray-ws"],
+    ]

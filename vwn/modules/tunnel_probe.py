@@ -63,15 +63,19 @@ def probe_once(port: int, timeout: int = 5, should_stop=None, tick=None) -> int 
     except OSError:
         return None
     deadline = time.monotonic() + timeout + 2
-    while p.poll() is None:
-        if (should_stop and should_stop()) or time.monotonic() > deadline:
-            p.kill()
-            p.wait()
-            return None
-        if tick:
-            tick()
-        time.sleep(STEP)
-    return _parse(p.stdout.read() if p.stdout else "", p.returncode)
+    try:
+        while p.poll() is None:
+            if (should_stop and should_stop()) or time.monotonic() > deadline:
+                p.kill()
+                p.wait()
+                return None
+            if tick:
+                tick()
+            time.sleep(STEP)
+        return _parse(p.stdout.read() if p.stdout else "", p.returncode)
+    finally:
+        if p.stdout:
+            p.stdout.close()
 
 
 def wait_alive(port: int, timeout: int = 30, try_timeout: int = 5,
