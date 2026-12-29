@@ -66,18 +66,24 @@ def _add_official_repo():
     _runcmd(pm["install"] + ["apt-transport-https", "gpg"], check=False)
     fd, key_tmp = tempfile.mkstemp(prefix="tor-key-", suffix=".asc")
     os.close(fd)
+    key_ok = False
     try:
         _runcmd(["curl", "-fL",
                  "https://deb.torproject.org/torproject.org/"
                  "A3C4F0F979CAA22CDBA8F512EE8CBC9E886DDD89.asc",
                  "-o", key_tmp], check=False)
-        if os.path.isfile(key_tmp):
+        if os.path.isfile(key_tmp) and os.path.getsize(key_tmp) > 0:
             _runcmd(["gpg", "--dearmor", "-o", KEYRING, key_tmp], check=False)
+            key_ok = os.path.isfile(KEYRING) and os.path.getsize(KEYRING) > 0
     finally:
         try:
             os.remove(key_tmp)
         except OSError:
             pass
+    if not key_ok:
+        # ключ/репозиторий недоступны (например, свежий релиз Ubuntu):
+        # не оставляем битый sources.list, установщик уйдёт в пакет дистрибутива
+        return False
     write_atomic(
         REPO_FILE,
         f"deb [signed-by={KEYRING}] https://deb.torproject.org/torproject.org {cn} main\n"

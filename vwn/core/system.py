@@ -91,7 +91,7 @@ def install_package(pkg: str) -> bool:
 
 
 def _apt_installed(pkg: str) -> bool:
-    r = shell.run(["dpkg", "-s", pkg], check=False)
+    r = shell.run(["dpkg", "-s", pkg], check=False, capture=True)
     return r.returncode == 0 and "Status: install ok installed" in (r.stdout or "")
 
 

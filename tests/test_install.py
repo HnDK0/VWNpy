@@ -693,3 +693,22 @@ def test_cli_provision_restarts_services_on_post_error(monkeypatch):
     assert r.exit_code != 0
     assert "subs boom" in r.output
     assert calls == [1]
+
+
+def test_apt_installed_captures_dpkg_output(monkeypatch, capsys):
+    from vwn.core import system
+
+    seen = {}
+
+    class R:
+        returncode = 0
+        stdout = "Package: curl\nStatus: install ok installed\n"
+        stderr = ""
+
+    def fake_run(cmd, *a, **k):
+        seen["capture"] = k.get("capture")
+        return R()
+
+    monkeypatch.setattr(system.shell, "run", fake_run)
+    assert system._apt_installed("curl") is True
+    assert seen["capture"] is True

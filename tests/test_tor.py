@@ -533,6 +533,11 @@ def test_tor_official_repo_uses_unique_tmp_keyfile(monkeypatch, tmp_path):
             p = cmd[cmd.index("-o") + 1]
             assert os.path.exists(p)
             key_paths.append(p)
+            with open(p, "wb") as fh:
+                fh.write(b"key")
+        if cmd[0] == "gpg":
+            with open(cmd[cmd.index("-o") + 1], "wb") as fh:
+                fh.write(b"keyring")
         return R()
 
     monkeypatch.setattr(tor.shell, "run", fake_run)
@@ -549,6 +554,38 @@ def test_tor_official_repo_uses_unique_tmp_keyfile(monkeypatch, tmp_path):
     assert len(key_paths) == 2
     assert key_paths[0] != key_paths[1]
     assert not os.path.exists(key_paths[-1])
+
+
+def test_tor_official_repo_skips_sources_on_key_failure(monkeypatch, tmp_path):
+    repo = tmp_path / "sources.list.d" / "tor.list"
+    keyring = tmp_path / "keyring.gpg"
+    monkeypatch.setattr(tor, "REPO_FILE", str(repo))
+    monkeypatch.setattr(tor, "KEYRING", str(keyring))
+
+    class R:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    class LsbR(R):
+        stdout = "resolute\n"
+
+    class FailR(R):
+        returncode = 22
+
+    def fake_run(cmd, *a, **kw):
+        cmd = list(cmd)
+        if cmd[:2] == ["lsb_release", "-sc"]:
+            return LsbR()
+        if cmd[0] == "curl":
+            return FailR()
+        return R()
+
+    monkeypatch.setattr(tor.shell, "run", fake_run)
+
+    assert tor._add_official_repo() is False
+    assert not repo.exists()
+    assert not keyring.exists()
 
 
 def test_tor_empty_domains_apply_clears_split_mode(monkeypatch, tmp_path):

@@ -820,7 +820,9 @@ class MihomoBackend:
         from vwn.core import tunnel_state
 
         users = users_mod.list_users()
-        if not users:
+        if users:
+            config.vwn_conf_set("UUID", users[0]["uuid"])
+        else:
             users = [{"uuid": params.uuid, "label": "default"}]
         # Fresh provision игнорирует старые Xray-JSON и ставит маркер listeners.
         tunnel_state.ensure_listeners_marker()

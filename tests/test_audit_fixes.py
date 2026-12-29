@@ -1368,3 +1368,62 @@ def test_mihomo_transaction_restores_subscription_files(xenv, monkeypatch):
     assert not (subdir / "new.txt").exists()
     assert map_path.read_text(encoding="utf-8") == "oldmap"
     assert config.vwn_conf_get("GRPC_SERVICE") == "sub"
+
+
+def test_provision_configs_applies_existing_users_uuids(xenv, monkeypatch):
+    from vwn.modules import xray, users
+
+    _audit_env(xenv, monkeypatch)
+    with open(xenv / "users.conf", "w", encoding="utf-8") as fh:
+        fh.write("old-user-uuid|alice|tok\n")
+
+    params = xray.provision_configs(
+        "vpn.example.com", "https://www.openstreetmap.org/",
+        "microsoft.com:443", private_key="PRIV")
+
+    assert params["uuid"] == "old-user-uuid"
+    assert config.vwn_conf_get("UUID") == "old-user-uuid"
+    for name in ("xray-reality.json", "grpc.json", "xhttp.json", "ws.json"):
+        cfg = json.loads((xenv / "xray" / name).read_text(encoding="utf-8"))
+        ids = [c["id"] for c in cfg["inbounds"][0]["settings"]["clients"]]
+        assert ids == ["old-user-uuid"], name
+
+
+def test_rebuild_configs_syncs_conf_uuid_with_first_user(xenv, monkeypatch):
+    from vwn.modules import xray
+
+    _audit_env(xenv, monkeypatch)
+    xray.provision_configs(
+        "vpn.example.com", "https://www.openstreetmap.org/",
+        "microsoft.com:443", private_key="PRIV")
+    with open(xenv / "users.conf", "w", encoding="utf-8") as fh:
+        fh.write("u1|one|t1\nu2|two|t2\n")
+    config.vwn_conf_set("UUID", "server-only-uuid")
+
+    xray.rebuild_configs()
+
+    assert config.vwn_conf_get("UUID") == "u1"
+    for name in ("xray-reality.json", "grpc.json", "xhttp.json", "ws.json"):
+        cfg = json.loads((xenv / "xray" / name).read_text(encoding="utf-8"))
+        ids = [c["id"] for c in cfg["inbounds"][0]["settings"]["clients"]]
+        assert ids == ["u1", "u2"], name
+
+
+def test_mihomo_provision_syncs_conf_uuid_with_existing_users(xenv, monkeypatch):
+    from vwn.modules import users
+    from vwn.cores import registry
+    from vwn.cores.base import ProvisionParams
+
+    _mihomo_env(xenv, monkeypatch)
+    with open(xenv / "users.conf", "w", encoding="utf-8") as fh:
+        fh.write("u1|one|t1\n")
+    backend = registry.get_core("mihomo")
+    params = ProvisionParams(
+        domain="vpn.example.com", stub="https://www.openstreetmap.org/",
+        uuid="fresh-server-uuid", grpc_service="svc1", xhttp_path="/v2/api/x",
+        ws_path="/v2/api/ws", short_id="abcd", private_key="PRIV",
+        reality_xhttp_path="/v2/api/r", reality_mode="xhttp",
+        decryption="", vless_encryption=False)
+    backend.provision(params)
+
+    assert config.vwn_conf_get("UUID") == "u1"

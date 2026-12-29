@@ -1653,6 +1653,12 @@ def provision_configs(domain: str, stub: str, reality_dest: str = "",
     reapply_tor()
     from vwn.modules.relay import reapply_routing as reapply_relay
     reapply_relay()
+    from vwn.modules import users as users_mod
+    users_mod.apply_users_to_configs(restart=False, backend="xray")
+    users_list = users_mod.list_users()
+    if users_list:
+        uuid_ = users_list[0]["uuid"]
+        config.vwn_conf_set("UUID", uuid_)
     _sync_disabled_configs(disabled)
     _apply_privacy_configs()
 
@@ -1800,8 +1806,11 @@ def rebuild_configs(refresh_ip: bool = False) -> None:
                     "Xray config invalid: %s\n%s" % (_cfg_name, (_r.stdout or _r.stderr or "").strip()[-500:])
                 )
 
-    from vwn.modules.users import apply_users_to_configs
-    apply_users_to_configs(restart=False, backend="xray")
+    from vwn.modules import users as users_mod
+    users_mod.apply_users_to_configs(restart=False, backend="xray")
+    users_list = users_mod.list_users()
+    if users_list:
+        config.vwn_conf_set("UUID", users_list[0]["uuid"])
     _re_render_nginx()
 
     from vwn.modules.warp import reapply_warp
