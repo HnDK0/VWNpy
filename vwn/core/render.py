@@ -8,7 +8,8 @@ from vwn.core.atomic import write_atomic
 _PLACEHOLDER_RE = re.compile(r"__([A-Z0-9_]+)__")
 
 
-def render_config(template: str, output: str, mapping: dict) -> None:
+def render_config(template: str, output: str, mapping: dict,
+                  mode: "int | None" = None) -> None:
     """Подставить пары KEY→VALUE в шаблон, записать в output.
 
     В шаблоне плейсхолдеры вида __PORT__, __UUID__ и т.п. Замена
@@ -20,7 +21,7 @@ def render_config(template: str, output: str, mapping: dict) -> None:
         lambda m: str(mapping[m.group(1)]) if m.group(1) in mapping else m.group(0),
         content,
     )
-    write_atomic(output, content)
+    write_atomic(output, content, mode=mode)
 
 
 if __name__ == "__main__":

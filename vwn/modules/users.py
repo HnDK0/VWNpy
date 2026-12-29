@@ -4,13 +4,14 @@
 Sub URL: https://<domain>/sub/<label>_<token>.txt
 """
 
+import ipaddress
 import json
+import logging
 import os
 import re
 import secrets
 import string
 import subprocess
-import urllib.request
 import uuid as uuid_mod
 
 from vwn.core import config, shell
@@ -20,6 +21,12 @@ USERS_FILE = "/usr/local/etc/xray/users.conf"
 SUB_DIR = "/usr/local/etc/xray/sub"
 
 _VWN_FLAG_CACHE: str | None = None
+
+MAX_LABEL_LEN = 64
+_NAME_MAX = 255
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9]+$")
+
+_logger = logging.getLogger(__name__)
 
 
 # ── helpers ─────────────────────────────────────────────────────
@@ -39,8 +46,30 @@ def safe_label(label: str) -> str:
     return re.sub(r"[^A-Za-z0-9_-]", "", label)
 
 
+def validate_token(token: str) -> str:
+    if not isinstance(token, str) or not _TOKEN_RE.fullmatch(token):
+        raise ValueError(f"Некорректный token подписки: {token!r}")
+    return token
+
+
+def validate_sub_label(label: str) -> str:
+    safe = safe_label(label)
+    if len(safe) > MAX_LABEL_LEN:
+        raise ValueError(f"Имя пользователя длиннее {MAX_LABEL_LEN} символов")
+    return safe
+
+
+def _sub_path_name(label: str, token: str, ext: str) -> str:
+    safe = validate_sub_label(label)
+    validate_token(token)
+    name = f"{safe}_{token}.{ext}"
+    if len(name.encode("utf-8")) > _NAME_MAX or os.path.basename(name) != name:
+        raise ValueError(f"Недопустимое имя файла подписки: {name!r}")
+    return name
+
+
 def sub_filename(label: str, token: str) -> str:
-    return f"{safe_label(label)}_{token}.txt"
+    return _sub_path_name(label, token, "txt")
 
 
 _SUB_FILE_RE = re.compile(r"^_[A-Za-z0-9]+\.(?:txt|html|yaml)$")
@@ -57,15 +86,21 @@ def _remove_user_sub_files(safe: str, token: str) -> None:
     Для легаси-label с пустым safe (кириллица) нельзя матчить по префиксу:
     иначе сносятся подписки остальных легаси-пользователей. Используем токен.
     """
+    if safe and (safe != safe_label(safe) or len(safe) > MAX_LABEL_LEN):
+        _logger.warning("Пропуск удаления подписок: некорректный label %r", safe)
+        return
+    try:
+        validate_token(token)
+    except ValueError:
+        _logger.warning("Пропуск удаления подписок: некорректный token")
+        return
     if not os.path.isdir(SUB_DIR):
         return
     if safe:
         names = {f for f in os.listdir(SUB_DIR)
                  if is_sub_file_for(f, safe)}
-    elif token:
-        names = {f"_{token}.{ext}" for ext in ("txt", "html", "yaml")}
     else:
-        return
+        names = {f"_{token}.{ext}" for ext in ("txt", "html", "yaml")}
     for f in os.listdir(SUB_DIR):
         if f in names:
             try:
@@ -100,11 +135,15 @@ def _validate_new_label(label: str, exclude_line: "int | None" = None) -> str:
     """Нормализовать и проверить новый label (только новый ввод)."""
     if not label or re.search(r"[\x00-\x1f\x7f]", label):
         raise ValueError("Некорректное имя пользователя")
+    if len(label) > MAX_LABEL_LEN:
+        raise ValueError(f"Имя пользователя длиннее {MAX_LABEL_LEN} символов")
     safe = safe_label(label)
     if not safe:
         raise ValueError(
             "Имя должно содержать латиницу, цифры, '_' или '-'"
         )
+    if len(safe) > MAX_LABEL_LEN:
+        raise ValueError(f"Имя пользователя длиннее {MAX_LABEL_LEN} символов")
     for i, u in enumerate(list_users(), 1):
         if exclude_line is not None and i == exclude_line:
             continue
@@ -121,25 +160,75 @@ def _country_code_to_flag(code: str) -> str:
     return "\U0001f310"
 
 
-def get_country_flag(ip: str) -> str:
+MMDB_FILE = "/usr/local/share/GeoLite2-Country.mmdb"
+
+
+def _country_code_for_ip(ip: str) -> str:
+    """ISO-код страны по IP локально через mmdblookup (без сети/DNS)."""
+    value = (ip or "").strip()
+    if not value:
+        return ""
     try:
-        url = f"https://ip-api.com/line/{ip}?fields=countryCode"
-        with urllib.request.urlopen(url, timeout=5) as resp:
-            code = resp.read().decode().strip()
-        if len(code) == 2 and code.isalpha():
-            return _country_code_to_flag(code)
-    except Exception:
-        pass
+        ipaddress.ip_address(value)
+    except ValueError:
+        return ""
     try:
         r = subprocess.run(
-            ["mmdblookup", "--file", "/usr/local/share/GeoLite2-Country.mmdb", "--ip", ip],
-            capture_output=True, text=True, check=False, timeout=5,
+            ["mmdblookup", "--file", MMDB_FILE, "--ip", value],
+            capture_output=True, text=True, check=False, timeout=3,
         )
-        m = re.search(r'"iso_code":\s+"([A-Z]{2})"', r.stdout or "")
-        if m:
-            return _country_code_to_flag(m.group(1))
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    m = re.search(r'"iso_code":\s+"([A-Z]{2})"', r.stdout or "")
+    return m.group(1) if m else ""
+
+
+def _resolve_host_ip(host: str, timeout: float = 3.0) -> str:
+    """Разрешить hostname в IPv4 с ограниченным таймаутом (для relay.configure)."""
+    value = (host or "").strip()
+    if not value:
+        return ""
+    try:
+        ipaddress.ip_address(value)
+        return value
+    except ValueError:
         pass
+    import socket
+    import threading
+
+    result: list[str] = []
+    done = threading.Event()
+
+    def _lookup() -> None:
+        try:
+            infos = socket.getaddrinfo(value, None, socket.AF_INET,
+                                       socket.SOCK_STREAM)
+            if infos:
+                result.append(infos[0][4][0])
+        except OSError:
+            pass
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=_lookup, daemon=True)
+    thread.start()
+    if not done.wait(timeout):
+        return ""
+    return result[0] if result else ""
+
+
+def country_for_host(host: str, timeout: float = 3.0) -> str:
+    """Страна relay-хоста: резолв (с таймаутом) и локальный mmdb."""
+    ip = _resolve_host_ip(host, timeout=timeout)
+    if not ip:
+        return ""
+    return _country_code_for_ip(ip)
+
+
+def get_country_flag(ip: str) -> str:
+    code = _country_code_for_ip(ip)
+    if code:
+        return _country_code_to_flag(code)
     return "\U0001f310"
 
 
@@ -176,13 +265,17 @@ def _xray_rule_is_global(rules: list, tag: str) -> bool:
 
 
 def _active_routing_rules() -> "list | None":
-    """Правила маршрутизации из первого существующего Xray-JSON (кроме grpc.json)."""
-    for name in config.XRAY_CONFIG_FILES:
-        if name == "grpc.json":
-            continue
-        cfg = _read_json(os.path.join(config.XRAY_DIR, name))
-        if cfg is not None:
-            return (cfg.get("routing") or {}).get("rules") or []
+    """Правила маршрутизации из первого существующего Xray-JSON (кроме grpc.json).
+
+    Если активных конфигов нет (все протоколы отключены), читаем .disabled.
+    """
+    for suffix in ("", ".disabled"):
+        for name in config.XRAY_CONFIG_FILES:
+            if name == "grpc.json":
+                continue
+            cfg = _read_json(os.path.join(config.XRAY_DIR, name + suffix))
+            if cfg is not None:
+                return (cfg.get("routing") or {}).get("rules") or []
     return None
 
 
@@ -245,16 +338,14 @@ def get_active_modes_suffix() -> str:
             suffix += " \U0001f531"
 
     if relay_g:
-        relay_cfg = _read_json(os.path.join(config.XRAY_DIR, "relay.json"))
-        relay_host = relay_cfg.get("host", "") if isinstance(relay_cfg, dict) else ""
-        if relay_host:
-            try:
-                url = f"https://ip-api.com/line/{relay_host}?fields=countryCode"
-                with urllib.request.urlopen(url, timeout=5) as resp:
-                    code = resp.read().decode().strip()
-                suffix += " \U0001f309" + _country_code_to_flag(code) if len(code) == 2 and code.isalpha() else " \U0001f309"
-            except Exception:
-                suffix += " \U0001f309"
+        relay_code = (config.vwn_conf_get("RELAY_COUNTRY") or "").strip().upper()
+        if not (len(relay_code) == 2 and relay_code.isalpha()):
+            relay_cfg = _read_json(os.path.join(config.XRAY_DIR, "relay.json"))
+            relay_host = relay_cfg.get("host", "") if isinstance(relay_cfg, dict) else ""
+            # Из relay.json берём только IP (локальный mmdb); hostname не резолвим.
+            relay_code = _country_code_for_ip(relay_host) if relay_host else ""
+        if len(relay_code) == 2 and relay_code.isalpha():
+            suffix += " \U0001f309" + _country_code_to_flag(relay_code)
         else:
             suffix += " \U0001f309"
 
@@ -294,6 +385,79 @@ def get_config_name(type_: str, label: str, flag: "str | None" = None,
     return f"{flag} VL-{type_} | {label} {flag}{modes}"
 
 
+# ── транзакции мутаций пользователей ────────────────────────────
+
+def _read_file_snapshot(path: str) -> "tuple[bytes, int] | None":
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+        return data, os.stat(path).st_mode & 0o777
+    except OSError:
+        return None
+
+
+def _restore_file_snapshot(path: str, snap: "tuple[bytes, int] | None") -> None:
+    try:
+        if snap is None:
+            if os.path.isfile(path):
+                os.remove(path)
+            return
+        data, mode = snap
+        write_atomic(path, data, mode=mode)
+    except OSError:
+        pass
+
+
+def _snapshot_users_state() -> dict:
+    paths = [USERS_FILE, config.NGINX_LOOPBACK_CONF]
+    for name in config.XRAY_CONFIG_FILES:
+        path = os.path.join(config.XRAY_DIR, name)
+        paths.extend((path, path + ".disabled"))
+    for name in config.MIHOMO_CONFIG_FILES:
+        key = name.rsplit(".", 1)[0]
+        paths.append(os.path.join(config.MIHOMO_DIR, key, name))
+    files = {path: _read_file_snapshot(path) for path in paths}
+    sub_existed = os.path.isdir(SUB_DIR)
+    sub_files: "dict[str, tuple[bytes, int] | None]" = {}
+    if sub_existed:
+        try:
+            for fname in os.listdir(SUB_DIR):
+                path = os.path.join(SUB_DIR, fname)
+                if os.path.isfile(path):
+                    sub_files[fname] = _read_file_snapshot(path)
+        except OSError:
+            pass
+    return {"files": files, "sub_existed": sub_existed, "sub_files": sub_files}
+
+
+def _restore_users_state(snap: dict) -> None:
+    for path, data in snap["files"].items():
+        _restore_file_snapshot(path, data)
+    if snap["sub_existed"]:
+        try:
+            os.makedirs(SUB_DIR, exist_ok=True)
+            for fname in os.listdir(SUB_DIR):
+                if fname not in snap["sub_files"]:
+                    try:
+                        os.remove(os.path.join(SUB_DIR, fname))
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        for fname, data in snap["sub_files"].items():
+            _restore_file_snapshot(os.path.join(SUB_DIR, fname), data)
+    elif os.path.isdir(SUB_DIR):
+        try:
+            for fname in os.listdir(SUB_DIR):
+                try:
+                    os.remove(os.path.join(SUB_DIR, fname))
+                except OSError:
+                    pass
+            os.rmdir(SUB_DIR)
+        except OSError:
+            pass
+
+
 # ── CRUD ────────────────────────────────────────────────────────
 
 def init_users_file() -> None:
@@ -315,25 +479,32 @@ def init_users_file() -> None:
 
 
 def add_user(label: str | None = None) -> dict:
-    init_users_file()
-    if not label:
-        n = users_count() + 1
-        label = f"user{n}"
-        while any(safe_label(u["label"]) == label for u in list_users()):
-            n += 1
+    if label:
+        label = _validate_new_label(label)
+    snap = _snapshot_users_state()
+    try:
+        init_users_file()
+        if not label:
+            n = users_count() + 1
             label = f"user{n}"
-    label = _validate_new_label(label)
-    uuid_val = str(uuid_mod.uuid4())
-    token = generate_token()
-    lines = _read_lines(USERS_FILE)
-    lines.append(f"{uuid_val}|{label}|{token}")
-    _write_lines(USERS_FILE, lines)
-    apply_users_to_configs()
-    from vwn.modules.sub import build_user_sub_file
-    domain = config.vwn_conf_get("DOMAIN") or ""
-    server_ip = config.vwn_conf_get("SERVER_IP") or ""
-    build_user_sub_file(uuid_val, label, token, domain, server_ip)
-    return {"uuid": uuid_val, "label": label, "token": token}
+            while any(safe_label(u["label"]) == label for u in list_users()):
+                n += 1
+                label = f"user{n}"
+        label = _validate_new_label(label)
+        uuid_val = str(uuid_mod.uuid4())
+        token = generate_token()
+        lines = _read_lines(USERS_FILE)
+        lines.append(f"{uuid_val}|{label}|{token}")
+        _write_lines(USERS_FILE, lines)
+        apply_users_to_configs()
+        from vwn.modules.sub import build_user_sub_file
+        domain = config.vwn_conf_get("DOMAIN") or ""
+        server_ip = config.vwn_conf_get("SERVER_IP") or ""
+        build_user_sub_file(uuid_val, label, token, domain, server_ip)
+        return {"uuid": uuid_val, "label": label, "token": token}
+    except BaseException:
+        _restore_users_state(snap)
+        raise
 
 
 def remove_user(line_no: int) -> bool:
@@ -365,14 +536,19 @@ def rename_user(line_no: int, new_label: str) -> bool:
     uuid_val = parts[0]
     token = parts[2] if len(parts) > 2 else ""
     lines[line_no - 1] = "|".join(parts)
-    _write_lines(USERS_FILE, lines)
-    _remove_user_sub_files(old_safe, token)
-    apply_users_to_configs()
-    from vwn.modules.sub import build_user_sub_file
-    domain = config.vwn_conf_get("DOMAIN") or ""
-    server_ip = config.vwn_conf_get("SERVER_IP") or ""
-    build_user_sub_file(uuid_val, new_label, token, domain, server_ip)
-    return True
+    snap = _snapshot_users_state()
+    try:
+        _write_lines(USERS_FILE, lines)
+        _remove_user_sub_files(old_safe, token)
+        apply_users_to_configs()
+        from vwn.modules.sub import build_user_sub_file
+        domain = config.vwn_conf_get("DOMAIN") or ""
+        server_ip = config.vwn_conf_get("SERVER_IP") or ""
+        build_user_sub_file(uuid_val, new_label, token, domain, server_ip)
+        return True
+    except BaseException:
+        _restore_users_state(snap)
+        raise
 
 
 def rekey_user(line_no: int) -> str | None:
@@ -385,13 +561,24 @@ def rekey_user(line_no: int) -> str | None:
     label = parts[1] if len(parts) > 1 else ""
     token = parts[2] if len(parts) > 2 else ""
     lines[line_no - 1] = "|".join(parts)
-    _write_lines(USERS_FILE, lines)
-    apply_users_to_configs()
-    from vwn.modules.sub import build_user_sub_file
-    domain = config.vwn_conf_get("DOMAIN") or ""
-    server_ip = config.vwn_conf_get("SERVER_IP") or ""
-    build_user_sub_file(new_uuid, label, token, domain, server_ip)
-    return new_uuid
+    snap = _snapshot_users_state()
+    try:
+        _write_lines(USERS_FILE, lines)
+        apply_users_to_configs()
+        from vwn.modules.sub import build_user_sub_file
+        domain = config.vwn_conf_get("DOMAIN") or ""
+        server_ip = config.vwn_conf_get("SERVER_IP") or ""
+        build_user_sub_file(new_uuid, label, token, domain, server_ip)
+        return new_uuid
+    except BaseException:
+        _restore_users_state(snap)
+        try:
+            from vwn.cores import refresh
+            refresh.restart_active_services()
+        except Exception as exc:
+            _logger.warning(
+                "не удалось перезапустить сервисы после отката rekey: %s", exc)
+        raise
 
 
 def reissue_token(line_no: int) -> str | None:
@@ -406,14 +593,19 @@ def reissue_token(line_no: int) -> str | None:
     else:
         parts[2] = new_token
     lines[line_no - 1] = "|".join(parts)
-    _write_lines(USERS_FILE, lines)
-    # удалить старые файлы подписки (для legacy safe="" — по старому токену)
-    _remove_user_sub_files(safe_label(parts[1]), old_token)
-    from vwn.modules.sub import build_user_sub_file
-    domain = config.vwn_conf_get("DOMAIN") or ""
-    server_ip = config.vwn_conf_get("SERVER_IP") or ""
-    build_user_sub_file(parts[0], parts[1], new_token, domain, server_ip)
-    return new_token
+    snap = _snapshot_users_state()
+    try:
+        _write_lines(USERS_FILE, lines)
+        # удалить старые файлы подписки (для legacy safe="" — по старому токену)
+        _remove_user_sub_files(safe_label(parts[1]), old_token)
+        from vwn.modules.sub import build_user_sub_file
+        domain = config.vwn_conf_get("DOMAIN") or ""
+        server_ip = config.vwn_conf_get("SERVER_IP") or ""
+        build_user_sub_file(parts[0], parts[1], new_token, domain, server_ip)
+        return new_token
+    except BaseException:
+        _restore_users_state(snap)
+        raise
 
 
 # ── apply / rebuild ─────────────────────────────────────────────
@@ -427,30 +619,14 @@ def _apply_users_to_xray(users_list: list[dict], restart: bool = True) -> None:
                      for u in users_list]
     clients_x = [{"id": u["uuid"], "email": u["label"]} for u in users_list]
 
-    grpc_path = os.path.join(config.XRAY_DIR, "grpc.json")
-    grpc_cfg = _read_json(grpc_path)
-    if grpc_cfg:
-        grpc_cfg["inbounds"][0]["settings"]["clients"] = clients_x
-        _write_json(grpc_path, grpc_cfg)
-
-    xh_path = os.path.join(config.XRAY_DIR, "xhttp.json")
-    xh_cfg = _read_json(xh_path)
-    if xh_cfg:
-        xh_cfg["inbounds"][0]["settings"]["clients"] = clients_x
-        _write_json(xh_path, xh_cfg)
-
-    ws_path = os.path.join(config.XRAY_DIR, "ws.json")
-    ws_cfg = _read_json(ws_path)
-    if ws_cfg:
-        ws_cfg["inbounds"][0]["settings"]["clients"] = clients_x
-        _write_json(ws_path, ws_cfg)
-
-    reality_path = os.path.join(config.XRAY_DIR, "xray-reality.json")
-    for rp in (reality_path, reality_path + ".disabled"):
-        r_cfg = _read_json(rp)
-        if r_cfg:
-            r_cfg["inbounds"][0]["settings"]["clients"] = clients_r
-            _write_json(rp, r_cfg)
+    for name in config.XRAY_CONFIG_FILES:
+        clients = clients_r if name == "xray-reality.json" else clients_x
+        path = os.path.join(config.XRAY_DIR, name)
+        for target in (path, path + ".disabled"):
+            cfg = _read_json(target)
+            if cfg:
+                cfg["inbounds"][0]["settings"]["clients"] = clients
+                _write_json(target, cfg)
 
     if restart:
         from vwn.cores import refresh
@@ -474,14 +650,16 @@ def _write_json(path: str, data: dict) -> None:
 
 
 def get_sub_url(label: str, token: str) -> str | None:
+    filename = _sub_path_name(label, token, "txt")
     domain = config.vwn_conf_get("DOMAIN")
     if not domain:
         return None
-    return f"https://{domain}/sub/{sub_filename(label, token)}"
+    return f"https://{domain}/sub/{filename}"
 
 
 def get_sub_yaml_url(label: str, token: str) -> str | None:
+    filename = _sub_path_name(label, token, "yaml")
     domain = config.vwn_conf_get("DOMAIN")
     if not domain:
         return None
-    return f"https://{domain}/sub/{safe_label(label)}_{token}.yaml"
+    return f"https://{domain}/sub/{filename}"

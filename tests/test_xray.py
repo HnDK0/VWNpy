@@ -603,7 +603,8 @@ def test_rebuild_respects_disabled_reality(paths, monkeypatch):
 def test_migrate_keeps_disabled_state(paths, monkeypatch):
     calls = _make_legacy(paths, monkeypatch, disabled_ws=True)
     xray.migrate_ws_to_grpc()
-    assert config.vwn_conf_get("DISABLED_PROTOCOLS") == "grpc"
+    assert config.vwn_conf_get("DISABLED_PROTOCOLS") == "grpc,ws"
+    assert "ws" in config.vwn_conf_get("DISABLED_PROTOCOLS").split(",")
     assert ["systemctl", "enable", "xray-grpc"] not in calls   # отключённый не включаем
 
 
@@ -612,6 +613,99 @@ def test_migrate_keeps_existing_grpc_service(paths, monkeypatch):
     config.vwn_conf_set("GRPC_SERVICE", "keepme")             # оборванная миграция
     xray.migrate_ws_to_grpc()
     assert config.vwn_conf_get("GRPC_SERVICE") == "keepme"
+
+
+def test_migrate_ws_enabled_disables_ws_and_excludes_active_service(
+        paths, monkeypatch):
+    from vwn.cores import registry
+
+    calls = _make_legacy(paths, monkeypatch)
+    assert xray.migrate_ws_to_grpc() is True
+    assert config.vwn_conf_get("DISABLED_PROTOCOLS") == "ws"
+    assert "xray-ws" not in registry.active_services(registry.get_core("xray"))
+    assert ["systemctl", "enable", "xray-grpc"] in calls
+    assert not (paths / "systemd" / "xray-ws.service").exists()
+
+
+def test_rebuild_writes_units_and_daemon_reload_before_enable(paths, monkeypatch):
+    import vwn.modules.sub as sub_mod
+    import vwn.modules.users as users_mod
+
+    xray.provision_configs("vpn.example.com", "https://www.openstreetmap.org/",
+                           "microsoft.com:443", private_key="PRIV")
+    monkeypatch.setattr(sub_mod, "rebuild_all_sub_files", lambda *a, **k: 0)
+    monkeypatch.setattr(users_mod, "USERS_FILE", str(paths / "users.conf"))
+    sd = paths / "systemd"
+    (sd / "xray-ws.service").unlink()
+    calls = []
+    unit_seen = {}
+
+    def fake_run(cmd, *a, **kw):
+        calls.append(list(cmd))
+        if list(cmd) == ["systemctl", "enable", "xray-ws"]:
+            unit_seen["exists"] = (sd / "xray-ws.service").is_file()
+        return None
+
+    monkeypatch.setattr(xray.shell, "run", fake_run)
+    xray.rebuild_configs()
+
+    assert unit_seen.get("exists") is True
+    first_reload = calls.index(["systemctl", "daemon-reload"])
+    i_enable_ws = calls.index(["systemctl", "enable", "xray-ws"])
+    assert first_reload < i_enable_ws
+
+
+def test_rebuild_uses_vwn_conf_private_key_over_stale_json(paths, monkeypatch):
+    import base64
+    import vwn.modules.sub as sub_mod
+    import vwn.modules.users as users_mod
+
+    xray.provision_configs("vpn.example.com", "https://www.openstreetmap.org/",
+                           "microsoft.com:443", private_key="KEYA")
+    old = json.loads((paths / "xray" / "xray-reality.json").read_text(
+        encoding="utf-8"))
+    assert old["inbounds"][0]["streamSettings"]["realitySettings"]["privateKey"] == "KEYA"
+    config.vwn_conf_set("REALITY_PRIVKEY", "KEYB")
+    config.vwn_conf_set("REALITY_PUBKEY", "PUB-KEYA")
+    monkeypatch.setattr(xray, "derive_reality_public",
+                        lambda priv: f"PUB-{priv}")
+    monkeypatch.setattr(sub_mod, "rebuild_all_sub_files", lambda *a, **k: 0)
+    monkeypatch.setattr(users_mod, "USERS_FILE", str(paths / "users.conf"))
+    monkeypatch.setattr(xray.shell, "run", lambda *a, **k: None)
+
+    xray.rebuild_configs()
+
+    cfg = json.loads((paths / "xray" / "xray-reality.json").read_text(
+        encoding="utf-8"))
+    assert cfg["inbounds"][0]["streamSettings"]["realitySettings"]["privateKey"] == "KEYB"
+    assert config.vwn_conf_get("REALITY_PUBKEY") == "PUB-KEYB"
+
+    out = paths / "sub"
+    sub_mod.build_user_sub_file(
+        "11111111-1111-1111-1111-111111111111", "alice", "tok",
+        "vpn.example.com", "1.2.3.4", output_dir=str(out), flag="")
+    txt = base64.b64decode((out / "alice_tok.txt").read_text(encoding="utf-8"))
+    assert b"pbk=PUB-KEYB" in txt
+
+
+def test_rebuild_falls_back_to_old_json_private_key(paths, monkeypatch):
+    import vwn.modules.sub as sub_mod
+    import vwn.modules.users as users_mod
+
+    xray.provision_configs("vpn.example.com", "https://www.openstreetmap.org/",
+                           "microsoft.com:443", private_key="KEYA")
+    config.vwn_conf_del("REALITY_PRIVKEY")
+    monkeypatch.setattr(xray, "derive_reality_public", lambda priv: "PUB")
+    monkeypatch.setattr(sub_mod, "rebuild_all_sub_files", lambda *a, **k: 0)
+    monkeypatch.setattr(users_mod, "USERS_FILE", str(paths / "users.conf"))
+    monkeypatch.setattr(xray.shell, "run", lambda *a, **k: None)
+
+    xray.rebuild_configs()
+
+    cfg = json.loads((paths / "xray" / "xray-reality.json").read_text(
+        encoding="utf-8"))
+    assert cfg["inbounds"][0]["streamSettings"]["realitySettings"]["privateKey"] == "KEYA"
+    assert config.vwn_conf_get("REALITY_PRIVKEY") == "KEYA"
 
 
 def test_rebuild_migrates_ws_install(paths, monkeypatch):
@@ -1138,3 +1232,364 @@ def test_provision_ws_disabled_omits_ws_location_and_unit(paths):
     ng = (paths / "xray_loopback.conf").read_text(encoding="utf-8")
     assert "connection_upgrade" not in ng
     assert not (paths / "systemd" / "xray-ws.service").exists()
+
+
+# ── Task 2.2: строгая валидация публичных путей ────────────────────
+
+@pytest.mark.parametrize("bad", [
+    "/", "//", "/.", "/..", "/a/./b", "/a/../b", "/a//b",
+    "/sub", "/sub/x", "/a b", "/a;b", "/a{b}", "/a\nb", " /a", "/a ",
+])
+def test_validate_public_path_rejects_bad(bad):
+    with pytest.raises(ValueError):
+        xray.validate_public_path(bad)
+
+
+def test_validate_public_path_rejects_collisions_and_accepts_valid():
+    with pytest.raises(ValueError):
+        xray.validate_public_path("/ws", other_paths=["/ws"])
+    with pytest.raises(ValueError):
+        xray.validate_public_path("/xhttp", reserved=["/xhttp"])
+    assert xray.validate_public_path("/v2/api/new") == "/v2/api/new"
+    assert xray.validate_public_path("a/b/") == "/a/b"
+
+
+def test_update_xhttp_path_rejects_invalid_without_changes(paths, monkeypatch):
+    xray.provision_configs("vpn.example.com", "https://www.openstreetmap.org/",
+                           "microsoft.com:443", private_key="PRIV")
+    old_conf = config.vwn_conf_get("XHTTP_PATH")
+    old_json = (paths / "xray" / "xhttp.json").read_text(encoding="utf-8")
+    old_ng = (paths / "xray_loopback.conf").read_text(encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(xray.shell, "run", lambda *a, **k: calls.append(a))
+    for bad in ("/", "//", "/.", "/a//b", "/sub", "/sub/x", "/ws"):
+        with pytest.raises(ValueError):
+            xray.update_xhttp_path(bad)
+    assert config.vwn_conf_get("XHTTP_PATH") == old_conf
+    assert (paths / "xray" / "xhttp.json").read_text(encoding="utf-8") == old_json
+    assert (paths / "xray_loopback.conf").read_text(encoding="utf-8") == old_ng
+    assert calls == []
+
+
+def test_update_ws_path_rejects_invalid_and_collisions(paths, monkeypatch):
+    xray.provision_configs("vpn.example.com", "https://www.openstreetmap.org/",
+                           "microsoft.com:443", private_key="PRIV")
+    old_conf = config.vwn_conf_get("WS_PATH")
+    old_json = (paths / "xray" / "ws.json").read_text(encoding="utf-8")
+    monkeypatch.setattr(xray.shell, "run", lambda *a, **k: None)
+    for bad in ("/", "//", "/.", "/a//b", "/sub", "/sub/x", "/xhttp"):
+        with pytest.raises(ValueError):
+            xray.update_ws_path(bad)
+    assert config.vwn_conf_get("WS_PATH") == old_conf
+    assert (paths / "xray" / "ws.json").read_text(encoding="utf-8") == old_json
+    xray.update_ws_path("/new/ws")
+    assert config.vwn_conf_get("WS_PATH") == "/new/ws"
+    wc = json.loads((paths / "xray" / "ws.json").read_text(encoding="utf-8"))
+    assert wc["inbounds"][0]["streamSettings"]["wsSettings"]["path"] == "/new/ws"
+
+
+def test_set_reality_mode_rejects_bad_explicit_path(paths, monkeypatch):
+    xray.provision_configs("vpn.example.com", "https://www.openstreetmap.org/",
+                           "microsoft.com:443", private_key="PRIV")
+    old_mode = config.vwn_conf_get("REALITY_MODE")
+    old_path = config.vwn_conf_get("REALITY_XHTTP_PATH")
+    monkeypatch.setattr(xray.shell, "run", lambda *a, **k: None)
+    for bad in ("/", "/sub/x", "/ws", "/a//b"):
+        with pytest.raises(ValueError):
+            xray.set_reality_mode("xhttp", xhttp_path=bad, restart=False)
+    assert config.vwn_conf_get("REALITY_MODE") == old_mode
+    assert config.vwn_conf_get("REALITY_XHTTP_PATH") == old_path
+
+
+def test_set_reality_mode_replaces_legacy_conflicting_ws_path(paths, monkeypatch):
+    xray.provision_configs("vpn.example.com", "https://www.openstreetmap.org/",
+                           "microsoft.com:443", private_key="PRIV")
+    monkeypatch.setattr(xray.shell, "run", lambda *a, **k: None)
+    config.vwn_conf_set("REALITY_XHTTP_PATH", "/ws")
+    xray.set_reality_mode("xhttp", restart=False)
+    p = config.vwn_conf_get("REALITY_XHTTP_PATH")
+    assert p and p != "/ws" and p.startswith("/v2/api/")
+
+
+def test_rebuild_configs_legacy_invalid_domain_falls_back(paths, monkeypatch):
+    xray.provision_configs("vpn.example.com", "https://www.openstreetmap.org/",
+                           "microsoft.com:443", private_key="PRIV")
+    import vwn.modules.sub as sub_mod
+    rebuilt = []
+    monkeypatch.setattr(sub_mod, "rebuild_all_sub_files",
+                        lambda *a, **k: rebuilt.append(1) or 0)
+    monkeypatch.setattr(xray.shell, "run", lambda *a, **k: None)
+    config.vwn_conf_set("DOMAIN", "bad domain\n")
+    xray.rebuild_configs()
+    assert config.vwn_conf_get("DOMAIN") == "example.com"
+    rc = json.loads((paths / "xray" / "xray-reality.json").read_text(encoding="utf-8"))
+    assert rc["inbounds"][0]["streamSettings"]["realitySettings"]["serverNames"] == ["example.com"]
+    ng = (paths / "xray_loopback.conf").read_text(encoding="utf-8")
+    assert "server_name example.com;" in ng
+    assert rebuilt
+
+
+# ── Task 3.4: подписки после reapply_* ──────────────────────────────
+
+def test_rebuild_configs_calls_reapply_before_sub_rebuild(paths, monkeypatch):
+    import vwn.modules.sub as sub_mod
+    from vwn.modules import warp, psiphon, tor, relay
+    xray.provision_configs("vpn.example.com", "https://www.openstreetmap.org/",
+                           "microsoft.com:443", private_key="PRIV")
+    monkeypatch.setattr(xray.shell, "run", lambda *a, **k: None)
+    events = []
+    monkeypatch.setattr(warp, "reapply_warp", lambda: events.append("warp"))
+    monkeypatch.setattr(psiphon, "reapply_routing", lambda: events.append("psiphon"))
+    monkeypatch.setattr(tor, "reapply_routing", lambda: events.append("tor"))
+    monkeypatch.setattr(relay, "reapply_routing", lambda: events.append("relay"))
+    monkeypatch.setattr(sub_mod, "rebuild_all_sub_files",
+                        lambda **kw: events.append("sub"))
+    xray.rebuild_configs()
+    assert events == ["warp", "psiphon", "tor", "relay", "sub"]
+
+
+def _patch_sub_output(paths, monkeypatch):
+    import vwn.modules.sub as sub_mod
+    import vwn.modules.users as users
+    monkeypatch.setattr(config, "NGINX_CONF_DIR", str(paths / "conf.d"))
+    monkeypatch.setattr(users, "USERS_FILE", str(paths / "users.conf"))
+    (paths / "users.conf").write_text("u1|one|t1\n", encoding="utf-8")
+    config.vwn_conf_set("SERVER_IP", "1.2.3.4")
+    monkeypatch.setattr(users, "get_cached_flag", lambda *a, **k: "")
+    orig = sub_mod.rebuild_all_sub_files
+
+    def wrapped(*a, **kw):
+        kw.setdefault("output_dir", str(paths / "sub"))
+        return orig(*a, **kw)
+    monkeypatch.setattr(sub_mod, "rebuild_all_sub_files", wrapped)
+
+
+@pytest.mark.parametrize("disabled", ["", "grpc"])
+def test_rebuild_configs_sub_suffix_sees_restored_global_tunnel(
+        paths, monkeypatch, disabled):
+    from vwn.modules import psiphon
+    xray.provision_configs("vpn.example.com", "https://www.openstreetmap.org/",
+                           "microsoft.com:443", private_key="PRIV")
+    _patch_sub_output(paths, monkeypatch)
+    bin_path = paths / "psiphon-tunnel-core"
+    bin_path.write_text("x", encoding="utf-8")
+    monkeypatch.setattr(psiphon, "BIN", str(bin_path))
+    monkeypatch.setattr(xray.shell, "run", lambda *a, **k: None)
+    if disabled:
+        config.vwn_conf_set("DISABLED_PROTOCOLS", disabled)
+    config.vwn_conf_set("PSIPHON_TUNNEL_MODE", "Global")
+    xray.rebuild_configs()
+    sub_dir = paths / "sub"
+    yaml_text = (sub_dir / "one_t1.yaml").read_text(encoding="utf-8")
+    assert "\U0001f310" in yaml_text
+    txt = (sub_dir / "one_t1.txt").read_text(encoding="utf-8")
+    import base64
+    decoded = base64.b64decode(txt).decode()
+    assert "%F0%9F%8C%90" in decoded or "\U0001f310" in decoded
+
+
+# ── Task 3.10: _restart_nginx_checked и логирование _restore_nginx_conf ──
+
+@pytest.mark.parametrize("exc", [
+    __import__("subprocess").CalledProcessError(
+        1, ["nginx", "-t"], "", "bad conf"),
+    __import__("subprocess").TimeoutExpired(
+        ["nginx", "-t"], 15, stderr="slow"),
+    OSError("nginx missing"),
+])
+def test_restart_nginx_checked_wraps_process_errors(monkeypatch, exc):
+    calls = []
+
+    def fake_run(cmd, *a, **kw):
+        calls.append(list(cmd))
+        if cmd == ["nginx", "-t"]:
+            raise exc
+        return None
+
+    monkeypatch.setattr(xray.shell, "run", fake_run)
+    with pytest.raises(RuntimeError, match="nginx config invalid"):
+        xray._restart_nginx_checked()
+    assert calls == [["nginx", "-t"]]
+
+
+def test_restart_nginx_checked_timeout_mentions_timeout(monkeypatch):
+    import subprocess
+
+    def fake_run(cmd, *a, **kw):
+        if cmd == ["nginx", "-t"]:
+            raise subprocess.TimeoutExpired(
+                ["nginx", "-t"], 15, stderr="still running")
+        return None
+
+    monkeypatch.setattr(xray.shell, "run", fake_run)
+    with pytest.raises(RuntimeError, match="timeout.*still running"):
+        xray._restart_nginx_checked()
+
+
+def test_restore_nginx_conf_logs_warning_on_oserror(
+        monkeypatch, tmp_path, caplog):
+    monkeypatch.setattr(config, "NGINX_LOOPBACK_CONF",
+                        str(tmp_path / "nginx.conf"))
+
+    def fail(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(xray, "write_atomic", fail)
+    with caplog.at_level("WARNING"):
+        xray._restore_nginx_conf("old-config")
+    assert "не удалось восстановить" in caplog.text
+
+
+def test_xray_test_config_uses_json_copy_for_disabled(tmp_path, monkeypatch):
+    import os
+    import vwn.modules.xray as xray_mod
+
+    disabled = tmp_path / "xhttp.json.disabled"
+    disabled.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(config, "XRAY_BIN", str(tmp_path / "xray-bin"))
+    (tmp_path / "xray-bin").write_text("", encoding="utf-8")
+    seen = {}
+
+    class R:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def fake_run(cmd, *a, **kw):
+        seen["path"] = cmd[cmd.index("-config") + 1]
+        assert seen["path"].endswith(".json"), seen["path"]
+        assert os.path.isfile(seen["path"])
+        return R()
+
+    monkeypatch.setattr(xray_mod.shell, "run", fake_run)
+    xray_mod._xray_test_config(str(disabled))
+    assert seen["path"] != str(disabled)
+    assert not list(tmp_path.glob(".vwn-test-*.json"))
+
+
+def test_restore_file_chowns_xray_group_with_explicit_mode(paths, monkeypatch):
+    import grp
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(grp, "getgrnam",
+                        lambda name: SimpleNamespace(gr_gid=1111))
+    chowns = []
+    monkeypatch.setattr(xray.os, "fchown",
+                        lambda fd, uid, gid: chowns.append((uid, gid)))
+    p = paths / "xray" / "xray-reality.json.disabled"
+    xray._restore_file(str(p), (b"{}", 0o640))
+
+    assert chowns == [(-1, 1111)]
+    assert os.stat(p).st_mode & 0o777 == 0o640
+
+
+def test_reality_xhttp_path_collides_with_xhttp_path(paths):
+    xray.provision_configs("vpn.example.com", "https://www.openstreetmap.org/",
+                           "microsoft.com:443", private_key="PRIV")
+    cur = config.vwn_conf_get("XHTTP_PATH")
+    assert config.vwn_conf_get("REALITY_XHTTP_PATH") != cur
+    with pytest.raises(ValueError):
+        xray.set_reality_mode("xhttp", xhttp_path=cur, restart=False)
+
+    config.vwn_conf_set("REALITY_XHTTP_PATH", cur)
+    xray.set_reality_mode("xhttp", restart=False)
+    assert config.vwn_conf_get("REALITY_XHTTP_PATH") != cur
+
+
+def test_xray_backend_write_units_omits_disabled_protocol(tmp_path, monkeypatch):
+    from vwn.cores.xray_backend import XrayBackend
+
+    xd = tmp_path / "xray"
+    xd.mkdir()
+    monkeypatch.setattr(config, "XRAY_DIR", str(xd))
+    monkeypatch.setattr(config, "SYSTEMD_DIR", str(tmp_path / "systemd"))
+    backend = XrayBackend()
+    backend.config_dir = str(xd)
+    for name in ("grpc.json", "xhttp.json", "ws.json"):
+        (xd / name).write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr("vwn.modules.sub.get_disabled_protocols",
+                        lambda: {"grpc"})
+    names = {os.path.basename(u) for u in backend.write_units()}
+    assert "xray-grpc.service" not in names
+    assert "xray-xhttp.service" in names
+    assert not (tmp_path / "systemd" / "xray-grpc.service").exists()
+
+
+def test_paths_validation_rejects_active_reality_xhttp_path(paths, monkeypatch):
+    xray.provision_configs("vpn.example.com", "https://www.openstreetmap.org/",
+                           "microsoft.com:443", private_key="PRIV")
+    config.vwn_conf_set("REALITY_MODE", "xhttp")
+    config.vwn_conf_set("REALITY_XHTTP_PATH", "/rx")
+    for fn in (xray.update_xhttp_path, xray.update_ws_path):
+        with pytest.raises(ValueError, match="конфликтует"):
+            fn("/rx")
+
+
+def test_sync_disabled_reality_preserves_reality_error_log(paths):
+    xray.provision_configs("vpn.example.com", "https://www.openstreetmap.org/",
+                           "microsoft.com:443", private_key="PRIV")
+    active = paths / "xray" / "xray-reality.json"
+    disabled = paths / "xray" / "xray-reality.json.disabled"
+    active.rename(disabled)
+    xray._sync_disabled_reality(str(disabled))
+    cfg = json.loads(disabled.read_text(encoding="utf-8"))
+    assert cfg["log"]["error"] == "/var/log/xray/reality-error.log"
+
+
+def test_validate_grpc_service_rejects_reserved_sub():
+    from vwn.core.validate import validate_grpc_service
+    with pytest.raises(ValueError, match="зарезервирован"):
+        validate_grpc_service("sub")
+
+
+def test_validate_rejects_sub_prefix_collisions():
+    from vwn.core.validate import validate_grpc_service
+    for bad in ("s", "su", "sub"):
+        with pytest.raises(ValueError):
+            validate_grpc_service(bad)
+    for bad in ("/s", "/su", "/sub", "/sub/x"):
+        with pytest.raises(ValueError):
+            xray.validate_public_path(bad)
+
+
+def test_re_render_nginx_fixes_legacy_grpc_service_sub(paths):
+    xray.provision_configs("vpn.example.com", "https://www.openstreetmap.org/",
+                           "microsoft.com:443", private_key="PRIV")
+    config.vwn_conf_set("GRPC_SERVICE", "sub")
+    xray._re_render_nginx()
+    assert config.vwn_conf_get("GRPC_SERVICE") == "grpc"
+    ng = (paths / "xray_loopback.conf").read_text(encoding="utf-8")
+    assert "location ^~ /grpc {" in ng
+
+
+def test_legacy_reality_xhttp_path_rejects_reserved_and_invalid(paths, monkeypatch):
+    xray.provision_configs("vpn.example.com", "https://www.openstreetmap.org/",
+                           "microsoft.com:443", private_key="PRIV")
+    monkeypatch.setattr(xray.shell, "run", lambda *a, **k: None)
+    for bad in ("/sub", "/a//b", "/s"):
+        config.vwn_conf_set("REALITY_MODE", "xhttp")
+        config.vwn_conf_set("REALITY_XHTTP_PATH", bad)
+        p = xray._resolve_reality_xhttp_path(None)
+        assert p.startswith("/v2/api/") and p != bad
+
+
+def test_snapshot_unreadable_file_is_not_deleted(paths, monkeypatch):
+    p = paths / "keep.conf"
+    p.write_text("data", encoding="utf-8")
+    real_open = open
+
+    def bad_open(path, *a, **k):
+        if str(path) == str(p):
+            raise PermissionError("denied")
+        return real_open(path, *a, **k)
+
+    monkeypatch.setattr("builtins.open", bad_open)
+    xray._restore_file(str(p), xray._snapshot_file(str(p)))
+    assert p.read_text(encoding="utf-8") == "data"
+
+
+def test_validate_uppercase_service_name_is_not_reserved():
+    from vwn.core.validate import validate_grpc_service
+    assert validate_grpc_service("S") == "S"
+    assert validate_grpc_service("SUB") == "SUB"

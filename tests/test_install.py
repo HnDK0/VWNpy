@@ -70,6 +70,13 @@ def test_validate_psiphon_warp_conflict():
             ["--domain", "x.com", "--psiphon-warp", "--no-warp"]))
 
 
+def test_validate_psiphon_warp_implies_psiphon():
+    opts = parse_auto_args(["--domain", "x.com", "--psiphon-warp"])
+    validate_auto_options(opts)
+    assert opts.psiphon_warp is True
+    assert opts.psiphon is True
+
+
 def test_validate_psiphon_country_uppercased():
     opts = parse_auto_args(["--domain", "x.com", "--psiphon", "--psiphon-country", "de"])
     validate_auto_options(opts)
@@ -213,6 +220,242 @@ def test_run_install_tunnels_after_core_and_restart(monkeypatch):
     assert events.index("nginx_reload") < events.index("start:xray-reality")
     assert events.index("start:xray-reality") < events.index("psiphon")
     assert events.index("psiphon") < events.index("restart_active")
+
+
+def test_install_psiphon_warp_installs_native_and_checks_10808(monkeypatch):
+    from vwn import install as install_mod
+    from vwn.core import shell
+    from vwn.modules import psiphon, warp
+
+    conf = {}
+    monkeypatch.setattr(install_mod.config, "vwn_conf_get",
+                        lambda k: conf.get(k))
+    calls = []
+
+    def fake_warp_install(method):
+        calls.append(("warp", method))
+        conf["WARP_METHOD"] = method
+
+    monkeypatch.setattr(warp, "install", fake_warp_install)
+    ports = []
+    monkeypatch.setattr(shell, "port_listening",
+                        lambda p, *a, **k: ports.append(p) or True)
+    monkeypatch.setattr(
+        psiphon, "install",
+        lambda country, tunnel_mode="plain": calls.append(
+            ("psiphon", country, tunnel_mode)) or True)
+
+    install_mod._install_psiphon_warp("DE")
+    assert calls == [("warp", "native"), ("psiphon", "DE", "warp")]
+    assert ports == [10808]
+
+
+def test_install_psiphon_warp_uses_existing_method_port(monkeypatch):
+    from vwn import install as install_mod
+    from vwn.core import shell
+    from vwn.modules import psiphon, warp
+
+    conf = {"WARP_METHOD": "amnezia"}
+    monkeypatch.setattr(install_mod.config, "vwn_conf_get",
+                        lambda k: conf.get(k))
+    monkeypatch.setattr(warp, "install",
+                        lambda m: (_ for _ in ()).throw(AssertionError("warp")))
+    ports = []
+    monkeypatch.setattr(shell, "port_listening",
+                        lambda p, *a, **k: ports.append(p) or True)
+    called = []
+    monkeypatch.setattr(psiphon, "install",
+                        lambda c, tunnel_mode="plain": called.append(
+                            (c, tunnel_mode)) or True)
+
+    install_mod._install_psiphon_warp("NL")
+    assert ports == [10809]
+    assert called == [("NL", "warp")]
+
+
+def test_install_psiphon_warp_fails_on_warp_failure(monkeypatch):
+    from vwn import install as install_mod
+    from vwn.modules import psiphon, warp
+
+    conf = {}
+    monkeypatch.setattr(install_mod.config, "vwn_conf_get",
+                        lambda k: conf.get(k))
+    # установка WARP не выставила WARP_METHOD — шаг должен упасть
+    monkeypatch.setattr(warp, "install", lambda m: None)
+    called = []
+    monkeypatch.setattr(psiphon, "install",
+                        lambda *a, **k: called.append(a) or True)
+    with pytest.raises(RuntimeError):
+        install_mod._install_psiphon_warp("DE")
+    assert called == []
+
+
+def test_install_psiphon_warp_fails_when_port_not_listening(monkeypatch):
+    from vwn import install as install_mod
+    from vwn.core import shell
+    from vwn.modules import psiphon
+
+    conf = {"WARP_METHOD": "native"}
+    monkeypatch.setattr(install_mod.config, "vwn_conf_get",
+                        lambda k: conf.get(k))
+    monkeypatch.setattr(shell, "port_listening", lambda *a, **k: False)
+    called = []
+    monkeypatch.setattr(psiphon, "install",
+                        lambda *a, **k: called.append(a) or True)
+    with pytest.raises(RuntimeError):
+        install_mod._install_psiphon_warp("DE")
+    assert called == []
+
+
+def _patch_run_install(monkeypatch, events):
+    from vwn import install as install_mod
+    from vwn.core import shell, system, config
+    from vwn.modules import users, sub, security
+    from vwn.cores import refresh
+
+    monkeypatch.setattr(shell, "is_root", lambda: True)
+    monkeypatch.setattr(system, "preflight", lambda: True)
+    monkeypatch.setattr(system, "setup_system_dns", lambda: None)
+    monkeypatch.setattr(system, "setup_swap", lambda: None)
+    monkeypatch.setattr(system, "install_packages", lambda pkgs: True)
+    monkeypatch.setattr(system, "install_package", lambda pkg: True)
+    monkeypatch.setattr(system, "install_nginx", lambda *a, **k: None)
+    monkeypatch.setattr(system, "install_xray", lambda *a, **k: None)
+    monkeypatch.setattr(system, "nginx_has_grpc_module", lambda: True)
+    monkeypatch.setattr(system, "get_server_ip", lambda: "1.2.3.4")
+    monkeypatch.setattr(security, "_parse_ssh_port", lambda: 22)
+    monkeypatch.setattr(security, "ipv6_disable", lambda: None)
+    monkeypatch.setattr(install_mod, "_setup_ufw", lambda *a: None)
+    monkeypatch.setattr(install_mod, "_provision_core",
+                        lambda opts: events.append("provision"))
+    monkeypatch.setattr(install_mod.cert, "provision_cert",
+                        lambda *a, **k: events.append("cert"))
+    monkeypatch.setattr(install_mod, "_enable_start",
+                        lambda svc: events.append(f"start:{svc}"))
+    monkeypatch.setattr(sub, "rebuild_all_sub_files", lambda *a, **k: None)
+    monkeypatch.setattr(shell, "nginx_reload",
+                        lambda: events.append("nginx_reload"))
+    monkeypatch.setattr(config, "vwn_conf_set", lambda k, v: None)
+    monkeypatch.setattr(users, "init_users_file", lambda: None)
+    monkeypatch.setattr(users, "list_users",
+                        lambda: [{"uuid": "u", "label": "default", "token": "t"}])
+    monkeypatch.setattr(users, "add_user", lambda *a, **k: {})
+    monkeypatch.setattr(refresh, "restart_active_services",
+                        lambda: events.append("restart_active"))
+    monkeypatch.setattr(shell, "run",
+                        lambda cmd, *a, **k: events.append(("cmd", tuple(cmd))))
+    return install_mod
+
+
+def test_run_install_jail_after_nginx_start(monkeypatch):
+    from vwn.modules import security
+    events = []
+    install_mod = _patch_run_install(monkeypatch, events)
+    monkeypatch.setattr(security, "webjail_enable",
+                        lambda: events.append("webjail"))
+
+    install_mod.run_install(["--domain", "vpn.test", "--jail"])
+
+    assert "webjail" in events
+    assert events.index("start:nginx") < events.index("webjail")
+    assert events.index("provision") < events.index("webjail")
+
+
+def test_install_packages_include_ping_and_dnsutils(monkeypatch):
+    from vwn.core import system
+
+    events: list = []
+    install_mod = _patch_run_install(monkeypatch, events)
+    captured: list[list[str]] = []
+    monkeypatch.setattr(system, "install_packages",
+                        lambda pkgs: captured.append(list(pkgs)) or True)
+
+    install_mod.run_install(["--domain", "vpn.test"])
+
+    assert captured
+    assert "iputils-ping" in captured[0]
+    assert "dnsutils" in captured[0]
+
+
+def test_run_install_psiphon_warp_without_psiphon_flag(monkeypatch):
+    events: list = []
+    install_mod = _patch_run_install(monkeypatch, events)
+    monkeypatch.setattr(
+        install_mod, "_install_psiphon_warp",
+        lambda country: events.append(("psiphon_warp", country)))
+
+    install_mod.run_install(
+        ["--domain", "vpn.test", "--psiphon-warp"])
+
+    assert ("psiphon_warp", "") in events
+
+
+def test_webjail_enable_fresh_mock_passes(monkeypatch, tmp_path):
+    import glob
+    from vwn.modules import security, privacy
+
+    jail = tmp_path / "jail.local"
+    filt = tmp_path / "filter.d" / "nginx-probe.conf"
+    monkeypatch.setattr(privacy, "status", lambda: {"enabled": False})
+    monkeypatch.setattr(security, "_F2B_JAIL_LOCAL", str(jail))
+    monkeypatch.setattr(security, "_WEBJAIL_FILTER", str(filt))
+    monkeypatch.setattr(security.shell, "service_active", lambda s: True)
+    monkeypatch.setattr(glob, "glob", lambda p: ["/var/log/nginx/access.log"])
+    monkeypatch.setattr(security.shell, "run", lambda *a, **k: type(
+        "R", (), {"returncode": 0, "stdout": ""})())
+
+    security.webjail_enable()
+
+    assert filt.is_file()
+    assert "[nginx-probe]" in jail.read_text(encoding="utf-8")
+
+
+def test_run_install_stops_old_core_before_provision_and_starts_new_after(
+        monkeypatch):
+    from vwn import install as install_mod
+    from vwn.core import shell, system, config
+    from vwn.modules import users, sub, security
+    from vwn.cores import refresh
+
+    events = []
+    monkeypatch.setattr(shell, "is_root", lambda: True)
+    monkeypatch.setattr(system, "preflight", lambda: True)
+    monkeypatch.setattr(system, "setup_system_dns", lambda: None)
+    monkeypatch.setattr(system, "setup_swap", lambda: None)
+    monkeypatch.setattr(system, "install_packages", lambda pkgs: True)
+    monkeypatch.setattr(system, "install_package", lambda pkg: True)
+    monkeypatch.setattr(system, "install_nginx", lambda *a, **k: None)
+    monkeypatch.setattr(system, "install_xray", lambda *a, **k: None)
+    monkeypatch.setattr(system, "nginx_has_grpc_module", lambda: True)
+    monkeypatch.setattr(system, "get_server_ip", lambda: "1.2.3.4")
+    monkeypatch.setattr(security, "_parse_ssh_port", lambda: 22)
+    monkeypatch.setattr(security, "ipv6_disable", lambda: None)
+    monkeypatch.setattr(install_mod, "_setup_ufw", lambda *a: None)
+    monkeypatch.setattr(install_mod, "_provision_core",
+                        lambda opts: events.append(("provision",)))
+    monkeypatch.setattr(install_mod.cert, "provision_cert", lambda *a, **k: None)
+    monkeypatch.setattr(install_mod, "_enable_start",
+                        lambda svc: events.append(("start", svc)))
+    monkeypatch.setattr(sub, "rebuild_all_sub_files", lambda *a, **k: None)
+    monkeypatch.setattr(shell, "nginx_reload", lambda: None)
+    monkeypatch.setattr(shell, "run",
+                        lambda cmd, *a, **k: events.append(tuple(cmd)))
+    monkeypatch.setattr(config, "vwn_conf_set", lambda k, v: None)
+    monkeypatch.setattr(users, "init_users_file", lambda: None)
+    monkeypatch.setattr(users, "list_users",
+                        lambda: [{"uuid": "u", "label": "default", "token": "t"}])
+    monkeypatch.setattr(users, "add_user", lambda *a, **k: {})
+    monkeypatch.setattr(refresh, "restart_active_services", lambda: None)
+
+    install_mod.run_install(["--domain", "vpn.test"])
+
+    i_stop = events.index(("systemctl", "stop", "xray-reality"))
+    i_disable = events.index(("systemctl", "disable", "xray-reality"))
+    i_provision = events.index(("provision",))
+    i_start = events.index(("start", "xray-reality"))
+    assert i_stop < i_provision
+    assert i_disable < i_provision
+    assert i_provision < i_start
 
 
 def test_parse_int_flag_bad_value_message():
@@ -405,3 +648,48 @@ def test_run_install_dies_on_bad_ssh_port(monkeypatch, capsys):
     out = capsys.readouterr()
     assert "ожидается целое число" in out.out + out.err
     assert "Traceback" not in out.out + out.err
+
+
+def test_run_install_subscriptions_strict_failure_exits_nonzero(
+        monkeypatch, capsys):
+    from vwn.modules import sub
+
+    events: list = []
+    install_mod = _patch_run_install(monkeypatch, events)
+    strict_calls = []
+
+    def fail_sub(*a, **kw):
+        strict_calls.append(kw.get("strict"))
+        raise RuntimeError("Подписки не пересобраны: нет SERVER_IP")
+
+    monkeypatch.setattr(sub, "rebuild_all_sub_files", fail_sub)
+
+    with pytest.raises(SystemExit) as exc:
+        install_mod.run_install(["--domain", "vpn.test"])
+
+    assert exc.value.code != 0
+    assert strict_calls == [True]
+    out = capsys.readouterr()
+    assert "FAIL" in out.out + out.err
+    assert "Traceback" not in out.out + out.err
+
+
+def test_cli_provision_restarts_services_on_post_error(monkeypatch):
+    from click.testing import CliRunner
+    from vwn import cli as vcli, install as install_mod
+    from vwn.modules import sub as sub_mod
+    from vwn.cores import refresh
+
+    calls = []
+    monkeypatch.setattr(install_mod, "_provision_core", lambda opts: None)
+
+    def boom(*a, **k):
+        raise RuntimeError("subs boom")
+
+    monkeypatch.setattr(sub_mod, "rebuild_all_sub_files", boom)
+    monkeypatch.setattr(refresh, "restart_active_services",
+                        lambda: calls.append(1))
+    r = CliRunner().invoke(vcli.cli, ["provision", "--domain", "vpn.example.com"])
+    assert r.exit_code != 0
+    assert "subs boom" in r.output
+    assert calls == [1]

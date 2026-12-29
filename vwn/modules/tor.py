@@ -1,9 +1,12 @@
 import os
 import re
+import tempfile
 import time
 
 from vwn.core import config, shell, system
+from vwn.core.atomic import write_atomic
 from vwn.core.color import console
+from vwn.core.validate import validate_domain
 from vwn.modules._outbound import add_outbound, remove_outbound
 
 PORT = 40003
@@ -61,16 +64,25 @@ def _add_official_repo():
     if not cn or os.path.isfile(REPO_FILE):
         return False
     _runcmd(pm["install"] + ["apt-transport-https", "gpg"], check=False)
-    _runcmd(["curl", "-fL",
-             "https://deb.torproject.org/torproject.org/"
-             "A3C4F0F979CAA22CDBA8F512EE8CBC9E886DDD89.asc",
-             "-o", "/tmp/tor-key.asc"], check=False)
-    if os.path.isfile("/tmp/tor-key.asc"):
-        _runcmd(["gpg", "--dearmor", "-o", KEYRING, "/tmp/tor-key.asc"], check=False)
-        os.remove("/tmp/tor-key.asc")
-    with open(REPO_FILE, "w") as f:
-        f.write(f"deb [signed-by={KEYRING}] https://deb.torproject.org/torproject.org {cn} main\n")
-        f.write(f"deb-src [signed-by={KEYRING}] https://deb.torproject.org/torproject.org {cn} main\n")
+    fd, key_tmp = tempfile.mkstemp(prefix="tor-key-", suffix=".asc")
+    os.close(fd)
+    try:
+        _runcmd(["curl", "-fL",
+                 "https://deb.torproject.org/torproject.org/"
+                 "A3C4F0F979CAA22CDBA8F512EE8CBC9E886DDD89.asc",
+                 "-o", key_tmp], check=False)
+        if os.path.isfile(key_tmp):
+            _runcmd(["gpg", "--dearmor", "-o", KEYRING, key_tmp], check=False)
+    finally:
+        try:
+            os.remove(key_tmp)
+        except OSError:
+            pass
+    write_atomic(
+        REPO_FILE,
+        f"deb [signed-by={KEYRING}] https://deb.torproject.org/torproject.org {cn} main\n"
+        f"deb-src [signed-by={KEYRING}] https://deb.torproject.org/torproject.org {cn} main\n",
+        mode=0o644)
     _runcmd(pm["update"], check=False)
     return True
 
@@ -253,8 +265,7 @@ def add_bridges(bridge_type: str, bridges: list[str]) -> bool:
         lines.append(f"ClientTransportPlugin snowflake exec {sf_bin} -log /var/log/tor/snowflake.log")
     for b in bridges:
         lines.append(f"Bridge {b}")
-    with open(CONFIG, "w") as f:
-        f.write("\n".join(lines) + "\n")
+    write_atomic(CONFIG, "\n".join(lines) + "\n", mode=0o644)
     _runcmd(["systemctl", "restart", "tor"])
     return True
 
@@ -266,8 +277,7 @@ def remove_bridges() -> None:
         current = f.read().splitlines()
     lines = [l for l in current
              if not l.startswith(("UseBridges", "ClientTransportPlugin", "Bridge "))]
-    with open(CONFIG, "w") as f:
-        f.write("\n".join(lines) + "\n")
+    write_atomic(CONFIG, "\n".join(lines) + "\n", mode=0o644)
     _runcmd(["systemctl", "restart", "tor"])
 
 
@@ -275,44 +285,68 @@ def remove_bridges() -> None:
 
 def _apply_domains() -> None:
     import json
+    from vwn.modules._outbound import _paths, read_cfg
+    from vwn.modules.tunnels import get_tunnel_mode, insert_before_catchall
+
+    domains = list_domains()
+    if not domains and config.vwn_conf_get("TOR_TUNNEL_MODE") == "Split":
+        config.vwn_conf_del("TOR_TUNNEL_MODE")
     if not os.path.isfile(DOMAINS_FILE):
         return
-    with open(DOMAINS_FILE) as f:
-        domains = [l.strip() for l in f if l.strip()]
-    if not domains:
-        _remove_from_configs()
-        return
-    from vwn.modules._outbound import _paths
-    from vwn.modules._domains import _is_global
-    from vwn.modules._outbound import read_cfg
+    has_outbound = False
+    global_blocked = False
     for path in _paths():
         if not os.path.isfile(path):
             continue
         cfg = read_cfg(path)
         if cfg is None:
             continue
-        if _is_global(cfg.get("routing", {}).get("rules", []), TAG):
-            return
-    add_outbound(TAG, "socks", PORT)
-    domains_json = [f"domain:{d}" for d in domains]
-    for path in _paths():
-        if not os.path.isfile(path):
+        if not any(o.get("tag") == TAG for o in cfg.get("outbounds", []) or []):
             continue
-        cfg = read_cfg(path)
-        if cfg is None:
+        has_outbound = True
+        if get_tunnel_mode(cfg, TAG) == "Global":
+            global_blocked = True
             continue
-        for r in cfg.setdefault("routing", {}).setdefault("rules", []):
-            if (r.get("outboundTag") == TAG
-                    and not r.get("inboundTag")
-                    and r.get("port") != "0-65535"):
-                r["domain"] = domains_json
-                r.pop("port", None)
-        from vwn.core.atomic import write_atomic
-        write_atomic(path, json.dumps(cfg, indent=2, ensure_ascii=False))
-    from vwn.core import tunnel_state
-    tunnel_state.sync()
-    from vwn.cores.refresh import apply_tunnel_change
-    apply_tunnel_change()
+        routing = cfg.get("routing")
+        if not isinstance(routing, dict):
+            routing = {}
+            cfg["routing"] = routing
+        rules = routing.setdefault("rules", [])
+        if not domains:
+            new_rules = [
+                r for r in rules
+                if not (r.get("outboundTag") == TAG
+                        and not r.get("inboundTag")
+                        and "domain" in r)]
+            changed = new_rules != rules
+            routing["rules"] = new_rules
+        else:
+            domains_json = [f"domain:{d}" for d in domains]
+            changed = False
+            updated = False
+            for r in rules:
+                if (r.get("outboundTag") == TAG
+                        and not r.get("inboundTag")
+                        and r.get("port") != "0-65535"):
+                    if r.get("domain") != domains_json or "port" in r:
+                        r["domain"] = domains_json
+                        r.pop("port", None)
+                        changed = True
+                    updated = True
+            if not updated:
+                insert_before_catchall(
+                    rules, {"type": "field", "domain": domains_json,
+                            "outboundTag": TAG})
+                changed = True
+        if changed:
+            write_atomic(path, json.dumps(cfg, indent=2, ensure_ascii=False))
+    if domains and has_outbound and not global_blocked:
+        config.vwn_conf_set("TOR_TUNNEL_MODE", "Split")
+    if has_outbound and not global_blocked:
+        from vwn.core import tunnel_state
+        tunnel_state.sync()
+        from vwn.cores.refresh import apply_tunnel_change
+        apply_tunnel_change()
 
 
 def _remove_from_configs() -> None:
@@ -320,36 +354,34 @@ def _remove_from_configs() -> None:
 
 
 def add_domain(domain: str) -> bool:
-    from vwn.modules._outbound import _paths
-    from vwn.modules._domains import _is_global
-    import json as _j
+    from vwn.modules._domains import _has_outbound
+    from vwn.modules._outbound import _paths, read_cfg
+    from vwn.modules.tunnels import get_tunnel_mode
+
+    validate_domain(domain)
     for path in _paths():
         if not os.path.isfile(path):
             continue
-        with open(path) as f:
-            cfg = _j.load(f)
-        if _is_global(cfg.get("routing", {}).get("rules", []), TAG):
+        cfg = read_cfg(path)
+        if cfg is None:
+            continue
+        if get_tunnel_mode(cfg, TAG) == "Global":
             return False
     os.makedirs(os.path.dirname(DOMAINS_FILE), exist_ok=True)
-    with open(DOMAINS_FILE, "a") as f:
-        f.write(domain + "\n")
-    with open(DOMAINS_FILE) as f:
-        lines = sorted(set(l.strip() for l in f if l.strip()))
-    with open(DOMAINS_FILE, "w") as f:
-        f.write("\n".join(lines) + "\n")
-    _apply_domains()
+    lines = sorted(set(list_domains() + [domain]))
+    write_atomic(DOMAINS_FILE, "\n".join(lines) + "\n")
+    if _has_outbound(TAG):
+        _apply_domains()
     return True
 
 
 def remove_domain(index: int) -> None:
     if not os.path.isfile(DOMAINS_FILE):
         return
-    with open(DOMAINS_FILE) as f:
-        lines = [l.strip() for l in f if l.strip()]
+    lines = list_domains()
     if 0 <= index < len(lines):
         lines.pop(index)
-        with open(DOMAINS_FILE, "w") as f:
-            f.write("\n".join(lines) + "\n" if lines else "")
+        write_atomic(DOMAINS_FILE, "\n".join(lines) + "\n" if lines else "")
         _apply_domains()
 
 
@@ -366,7 +398,8 @@ def reapply_routing() -> None:
     from vwn.core import config as _cfg
     from vwn.core.atomic import write_atomic
     from vwn.modules._outbound import _paths, add_outbound, has_outbound, is_installed
-    from vwn.modules.tunnels import insert_before_catchall
+    from vwn.modules.tunnels import insert_before_catchall, normalize_tunnel_conflicts
+    normalize_tunnel_conflicts()
     mode = _cfg.vwn_conf_get("TOR_TUNNEL_MODE") or ""
     if not (os.path.isfile(CONFIG) or is_installed(TAG)):
         return
@@ -409,14 +442,15 @@ def _write_config(country: str) -> None:
             preserved = [l.rstrip("\n") for l in f
                          if l.startswith(("UseBridges", "Bridge ",
                                           "ClientTransportPlugin"))]
-    with open(CONFIG, "w") as f:
-        f.write(f"SocksPort 127.0.0.1:{PORT}\n")
-        f.write(f"ControlPort 127.0.0.1:{CONTROL_PORT}\n")
-        f.write("SocksPolicy accept 127.0.0.1\n")
-        f.write("Log notice file /var/log/tor/notices.log\n")
-        f.write("DataDirectory /var/lib/tor\n")
-        if country:
-            f.write(f"ExitNodes {{{country}}}\n")
-            f.write("StrictNodes 1\n")
-        for line in preserved:
-            f.write(line + "\n")
+    lines = [
+        f"SocksPort 127.0.0.1:{PORT}",
+        f"ControlPort 127.0.0.1:{CONTROL_PORT}",
+        "SocksPolicy accept 127.0.0.1",
+        "Log notice file /var/log/tor/notices.log",
+        "DataDirectory /var/lib/tor",
+    ]
+    if country:
+        lines.append(f"ExitNodes {{{country}}}")
+        lines.append("StrictNodes 1")
+    lines.extend(preserved)
+    write_atomic(CONFIG, "\n".join(lines) + "\n", mode=0o644)

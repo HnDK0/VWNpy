@@ -295,6 +295,62 @@ def test_dns_menu_custom_validates_and_applies(monkeypatch, has_resolvectl, expe
     assert "Некорректный IPv6-адрес: zz" in out
 
 
+def test_security_menu_ufw_allow_existing_foreign_no_fail(monkeypatch, capsys):
+    from vwn.modules import security
+    from vwn.tui import security_menu
+
+    buf = _console_buf(monkeypatch, security_menu)
+
+    class R:
+        def __init__(self, out=""):
+            self.returncode = 0
+            self.stdout = out
+            self.stderr = ""
+
+    ufw_calls = []
+
+    def fake_run(cmd, *a, **kw):
+        cmd = list(cmd)
+        ufw_calls.append(cmd)
+        if cmd[:3] == ["ufw", "status", "numbered"]:
+            return R("[ 1] 80/tcp ALLOW IN Anywhere # foreign\n")
+        if cmd[:3] == ["ufw", "show", "added"]:
+            return R("Added user rules:\nufw allow 80/tcp comment 'foreign'\n")
+        return R()
+
+    monkeypatch.setattr(security, "ufw_installed", lambda: True)
+    monkeypatch.setattr(security.shell, "run", fake_run)
+    monkeypatch.setattr(security, "bbr_status",
+                        lambda: {"enabled": False, "algo": "cubic"})
+    monkeypatch.setattr(security, "fail2ban_status",
+                        lambda active=None: {"active": False, "jailed": 0})
+    monkeypatch.setattr(security, "ufw_status", lambda: {
+        "active": True, "installed": True, "rules": ["80/tcp # foreign"]})
+    monkeypatch.setattr(security, "webjail_status",
+                        lambda active=None: {"enabled": False, "banned": 0})
+    monkeypatch.setattr(security, "ipv6_status",
+                        lambda: {"disabled": False})
+    monkeypatch.setattr(security, "cpu_guard_status", lambda: False)
+    monkeypatch.setattr(security, "ssh_password_auth_status",
+                        lambda: {"password_auth": True,
+                                 "root_password_login": False})
+    monkeypatch.setattr(security, "_parse_ssh_port", lambda: 22)
+    monkeypatch.setattr(security_menu, "_parse_ssh_port", lambda: 22)
+    monkeypatch.setattr(security_menu, "dns_status",
+                        lambda: {"preset": "", "v4": ["", ""], "v6": ["", ""]})
+    monkeypatch.setattr(security_menu.shell, "services_active", lambda names: {})
+    monkeypatch.setattr(security_menu, "wait_key", lambda: None)
+    it = iter(["7", "80", "0"])
+    monkeypatch.setattr(builtins, "input", lambda *a: next(it))
+
+    security_menu.security_menu()
+
+    out = buf.getvalue() + capsys.readouterr().out
+    assert "DONE Разрешить порт UFW 80" in out
+    assert "FAIL" not in out
+    assert not any(c[:2] == ["ufw", "allow"] for c in ufw_calls)
+
+
 # ── Логи без shell-пайплайнов и от активного ядра ──────────────────
 
 @pytest.mark.parametrize("core,services", [
@@ -499,6 +555,92 @@ def test_update_nginx_reports_result(monkeypatch):
     assert "Обновлять нечего" in buf.getvalue()
 
 
+def test_add_domain_flow_invalid_stays_in_menu(monkeypatch):
+    buf = _console_buf(monkeypatch, helpers)
+    monkeypatch.setattr(helpers, "wait_key", lambda: None)
+    it = iter(["1", "bad domain", "0"])
+    monkeypatch.setattr(builtins, "input", lambda *a: next(it))
+
+    helpers.menu_loop(lambda: [("Добавить домен",
+                                lambda: helpers.add_domain_flow("tor"))])
+
+    assert "Ошибка" in buf.getvalue()
+
+
+@pytest.mark.parametrize("answer,expect_renew", [
+    (True, ["renew:new.example.com"]),
+    (False, []),
+])
+def test_reality_change_domain_offers_ssl_renew_before_update(
+        monkeypatch, answer, expect_renew):
+    from vwn.modules import sub, xray
+    from vwn.tui import protocols_menu
+
+    events: list[str] = []
+    monkeypatch.setattr(xray, "read_reality_info", lambda: {
+        "mode": "tcp", "port": 443, "sni": "old.example.com",
+        "uuid": "uuid-1234", "pub_key": "pubkey", "short_id": "ab"})
+    monkeypatch.setattr(xray, "update_domain",
+                        lambda d: events.append(f"update:{d}"))
+    monkeypatch.setattr(sub, "get_disabled_protocols", lambda: set())
+    monkeypatch.setattr(protocols_menu, "confirm",
+                        lambda msg: events.append(f"confirm:{msg}") or answer)
+    monkeypatch.setattr(protocols_menu, "_renew_ssl_flow",
+                        lambda d: events.append(f"renew:{d}"))
+    monkeypatch.setattr(protocols_menu, "run_task", lambda title, fn: fn())
+    monkeypatch.setattr(protocols_menu, "wait_key", lambda: None)
+    _console_buf(monkeypatch, protocols_menu)
+    it = iter(["3", "new.example.com", "0"])
+    monkeypatch.setattr(builtins, "input", lambda *a: next(it))
+
+    protocols_menu.manage_reality()
+
+    assert events[0].startswith("confirm:")
+    assert events[1:] == expect_renew + ["update:new.example.com"]
+
+
+def test_full_remove_stops_exact_services_before_deleting(monkeypatch):
+    from types import SimpleNamespace
+    from vwn.cores import registry
+    from vwn.modules import backup
+    from vwn.tui import menu
+
+    events: list[tuple] = []
+    monkeypatch.setattr(
+        registry, "get_core",
+        lambda name=None: SimpleNamespace(
+            services=("xray-reality",) if name == "xray"
+            else ("mihomo-reality",)))
+    monkeypatch.setattr(menu.shell, "run",
+                        lambda argv, *a, **k: events.append(tuple(argv)))
+    monkeypatch.setattr(menu.subprocess, "run",
+                        lambda argv, *a, **k: events.append(tuple(argv)))
+    monkeypatch.setattr(backup, "full_remove_paths",
+                        lambda: ["/usr/local/etc/xray"])
+    monkeypatch.setattr(menu, "wait_key", lambda: None)
+    monkeypatch.setattr(
+        menu.console, "print",
+        lambda *a, **k: events.append(("print", str(a[0]) if a else "")))
+    it = iter(["yes", "y"])
+    monkeypatch.setattr(builtins, "input", lambda *a: next(it))
+
+    menu.full_remove()
+
+    expected = backup.full_remove_services(
+        ["xray-reality.service", "mihomo-reality.service"])
+    ops = [e for e in events if e and e[0] == "systemctl"
+           and len(e) >= 3 and e[1] in ("stop", "disable")]
+    assert ops == [("systemctl", op, svc)
+                   for svc in expected for op in ("stop", "disable")]
+    rm_idx = next(i for i, e in enumerate(events)
+                  if e and e[0] == "rm" and e[1] == "-rf")
+    assert all(i < rm_idx for i, e in enumerate(events)
+               if e and e[0] == "systemctl" and e[1] in ("stop", "disable"))
+    msg_idx = next(i for i, e in enumerate(events)
+                   if e and e[0] == "print" and "удалён" in e[1])
+    assert rm_idx < msg_idx
+
+
 def test_full_remove_declined_does_nothing(monkeypatch):
     from vwn.modules import backup
     from vwn.tui import menu
@@ -620,3 +762,484 @@ def test_dashboard_shows_core_and_version(monkeypatch):
     out = buf.getvalue()
     assert "Ядро:" in out and "xray" in out and "26.12.22" in out
     assert "VWN Панель" in out
+
+
+# ── TUI: Psiphon поверх WARP требует готовый WARP ──────────────────
+
+def test_ensure_warp_ready_declines_when_missing(monkeypatch):
+    from vwn.modules import warp
+    from vwn.tui import tunnel_menu
+
+    buf = _console_buf(monkeypatch, tunnel_menu)
+    monkeypatch.setattr(warp, "status", lambda: {"method": ""})
+    monkeypatch.setattr(tunnel_menu, "confirm", lambda *a: False)
+    installed = []
+    monkeypatch.setattr(warp, "install", lambda m: installed.append(m))
+
+    assert tunnel_menu._ensure_warp_ready() is False
+    assert installed == []
+    assert "WARP не установлен" in buf.getvalue()
+
+
+def test_ensure_warp_ready_uses_method_port(monkeypatch):
+    from vwn.core import shell
+    from vwn.modules import warp
+    from vwn.tui import tunnel_menu
+
+    buf = _console_buf(monkeypatch, tunnel_menu)
+    monkeypatch.setattr(warp, "status", lambda: {"method": "amnezia"})
+    monkeypatch.setattr(tunnel_menu.config, "vwn_conf_get",
+                        lambda k: "amnezia" if k == "WARP_METHOD" else None)
+    monkeypatch.setattr(tunnel_menu, "confirm",
+                        lambda *a: (_ for _ in ()).throw(AssertionError("confirm")))
+    ports = []
+    monkeypatch.setattr(shell, "port_listening",
+                        lambda p, *a, **k: ports.append(p) or True)
+
+    assert tunnel_menu._ensure_warp_ready() is True
+    assert ports == [10809]
+    assert "10809" in buf.getvalue()
+
+
+# ── TUI: Relay check_ip (пути/процессы/temp) ───────────────────────
+
+def _relay_check_fn(monkeypatch):
+    from vwn.tui import menu
+    captured = {}
+
+    def fake_manage(name, svc, tag, *a, **k):
+        captured.update(k.get("extra") or {})
+
+    monkeypatch.setattr(menu, "manage_tunnel", fake_manage)
+    menu._manage_relay()
+    return captured["Проверить IP через Relay"]
+
+
+def test_relay_check_ip_missing_xray_message(monkeypatch, tmp_path):
+    from vwn.modules import relay
+    from vwn.tui import menu
+
+    fn = _relay_check_fn(monkeypatch)
+    buf = _console_buf(monkeypatch, menu)
+    monkeypatch.setattr(menu.config, "XRAY_BIN", str(tmp_path / "missing-xray"))
+    monkeypatch.setattr(relay, "status", lambda: {
+        "configured": True, "protocol": "vless",
+        "host": "1.2.3.4", "port": 443})
+    monkeypatch.setattr(subprocess, "Popen",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            AssertionError("Popen")))
+    fn()
+    assert "xray не найден" in buf.getvalue()
+
+
+def test_relay_check_ip_uses_devnull_and_cleans_up(monkeypatch, tmp_path):
+    import json
+    from vwn.core import shell
+    from vwn.modules import relay
+    from vwn.tui import menu
+
+    xray_bin = tmp_path / "xray"
+    xray_bin.write_text("bin")
+    xray_dir = tmp_path / "xraydir"
+    fn = _relay_check_fn(monkeypatch)
+    buf = _console_buf(monkeypatch, menu)
+    monkeypatch.setattr(menu.config, "XRAY_BIN", str(xray_bin))
+    monkeypatch.setattr(menu.config, "XRAY_DIR", str(xray_dir))
+    monkeypatch.setattr(relay, "status", lambda: {
+        "configured": True, "protocol": "vless",
+        "host": "1.2.3.4", "port": 443})
+    monkeypatch.setattr(relay, "_build_outbound", lambda s: {
+        "tag": "relay", "protocol": "vless"})
+
+    class _Proc:
+        def __init__(self):
+            self.killed = False
+            self.waited = False
+            self.rc = None
+        def poll(self):
+            return None
+        def kill(self):
+            self.killed = True
+        def wait(self):
+            self.waited = True
+
+    proc = _Proc()
+    popen_calls = []
+    cfg_data = {}
+
+    def fake_popen(cmd, *a, **k):
+        popen_calls.append((list(cmd), dict(k)))
+        with open(cmd[cmd.index("-config") + 1]) as fh:
+            cfg_data.update(json.load(fh))
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    ports = []
+    monkeypatch.setattr(shell, "port_listening",
+                        lambda p, *a, **k: ports.append(p) or True)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k:
+                        subprocess.CompletedProcess(a[0], 0, "1.2.3.4\n", ""))
+
+    fn()
+
+    assert len(popen_calls) == 1
+    cmd, kw = popen_calls[0]
+    assert cmd[0] == str(xray_bin)
+    assert cmd[1:3] == ["run", "-config"]
+    assert cmd[cmd.index("-config") + 1].endswith(".json")
+    assert kw.get("stdout") is subprocess.DEVNULL
+    assert kw.get("stderr") is subprocess.DEVNULL
+    assert cfg_data["inbounds"][0]["port"] == ports[0]
+    assert proc.killed and proc.waited
+    assert list(xray_dir.iterdir()) == []
+    assert "Relay IP: 1.2.3.4" in buf.getvalue()
+
+
+def test_relay_check_ip_popen_error_shown(monkeypatch, tmp_path):
+    from vwn.modules import relay
+    from vwn.tui import menu
+
+    xray_bin = tmp_path / "xray"
+    xray_bin.write_text("bin")
+    xray_dir = tmp_path / "xraydir"
+    fn = _relay_check_fn(monkeypatch)
+    buf = _console_buf(monkeypatch, menu)
+    monkeypatch.setattr(menu.config, "XRAY_BIN", str(xray_bin))
+    monkeypatch.setattr(menu.config, "XRAY_DIR", str(xray_dir))
+    monkeypatch.setattr(relay, "status", lambda: {
+        "configured": True, "protocol": "vless",
+        "host": "1.2.3.4", "port": 443})
+    monkeypatch.setattr(relay, "_build_outbound", lambda s: {
+        "tag": "relay", "protocol": "vless"})
+    monkeypatch.setattr(subprocess, "Popen",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            OSError("exec denied")))
+
+    fn()
+
+    out = buf.getvalue()
+    assert "exec denied" in out
+    assert "Traceback" not in out
+    assert list(xray_dir.iterdir()) == []
+
+
+def test_relay_check_ip_xray_exits_shows_error(monkeypatch, tmp_path):
+    from vwn.modules import relay
+    from vwn.tui import menu
+
+    xray_bin = tmp_path / "xray"
+    xray_bin.write_text("bin")
+    xray_dir = tmp_path / "xraydir"
+    fn = _relay_check_fn(monkeypatch)
+    buf = _console_buf(monkeypatch, menu)
+    monkeypatch.setattr(menu.config, "XRAY_BIN", str(xray_bin))
+    monkeypatch.setattr(menu.config, "XRAY_DIR", str(xray_dir))
+    monkeypatch.setattr(relay, "status", lambda: {
+        "configured": True, "protocol": "vless",
+        "host": "1.2.3.4", "port": 443})
+    monkeypatch.setattr(relay, "_build_outbound", lambda s: {
+        "tag": "relay", "protocol": "vless"})
+
+    class _Proc:
+        returncode = 1
+        def __init__(self):
+            self.killed = False
+            self.waited = False
+        def poll(self):
+            return 1
+        def kill(self):
+            self.killed = True
+        def wait(self):
+            self.waited = True
+
+    proc = _Proc()
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: proc)
+    monkeypatch.setattr(subprocess, "run",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            AssertionError("curl must not run")))
+
+    fn()
+
+    out = buf.getvalue()
+    assert "xray завершился" in out
+    assert proc.killed and proc.waited
+    assert list(xray_dir.iterdir()) == []
+
+
+# ── Task 3.7: TUI Relay status/delete и WARP stopped ───────────────
+
+def _capture_tunnel_menu(monkeypatch):
+    from vwn.tui import tunnel_menu
+    captured = {}
+    monkeypatch.setattr(
+        tunnel_menu, "menu_loop",
+        lambda build, render=None: captured.update(build=build(), render=render))
+    return tunnel_menu, captured
+
+
+def test_tunnel_menu_relay_active_and_delete_with_confirm(monkeypatch, tmp_path):
+    import json
+    from vwn.modules import relay, tunnels
+    from vwn.tui import tunnel_menu
+
+    monkeypatch.setattr(relay, "CONFIG", str(tmp_path / "relay.json"))
+    (tmp_path / "relay.json").write_text(
+        json.dumps({"protocol": "socks", "host": "1.2.3.4", "port": 1080}),
+        encoding="utf-8")
+    monkeypatch.setattr(tunnels, "get_tunnel_mode_current", lambda tag: "Global")
+    calls = []
+    monkeypatch.setattr(relay, "remove", lambda: calls.append("remove"))
+    monkeypatch.setattr(tunnel_menu, "wait_key", lambda: None)
+    monkeypatch.setattr(tunnel_menu, "confirm",
+                        lambda text: calls.append(("confirm", text)) or True)
+    monkeypatch.setattr(tunnel_menu, "run_task",
+                        lambda title, fn: calls.append(title) or fn())
+    buf = _console_buf(monkeypatch, tunnel_menu)
+    tm, captured = _capture_tunnel_menu(monkeypatch)
+    tm.manage_tunnel("Relay", "", "relay", has_configure=True)
+
+    captured["render"]()
+    out = buf.getvalue()
+    assert "Relay" in out and "ACTIVE" in out
+
+    items = dict(captured["build"])
+    assert "Удалить" in items
+    items["Удалить"]()
+    assert "remove" in calls
+    assert any(isinstance(c, tuple) and c[0] == "confirm" for c in calls)
+
+
+def test_tunnel_menu_relay_delete_requires_confirm(monkeypatch, tmp_path):
+    from vwn.modules import relay, tunnels
+    from vwn.tui import tunnel_menu
+
+    monkeypatch.setattr(tunnels, "get_tunnel_mode_current", lambda tag: "OFF")
+    removed = []
+    monkeypatch.setattr(relay, "remove", lambda: removed.append(1))
+    monkeypatch.setattr(tunnel_menu, "wait_key", lambda: None)
+    monkeypatch.setattr(tunnel_menu, "confirm", lambda text: False)
+    _console_buf(monkeypatch, tunnel_menu)
+    tm, captured = _capture_tunnel_menu(monkeypatch)
+    tm.manage_tunnel("Relay", "", "relay", has_configure=True)
+    dict(captured["build"])["Удалить"]()
+    assert removed == []
+
+
+def test_tunnel_menu_relay_configure_requires_confirm_before_overwrite(
+        monkeypatch, tmp_path):
+    import json
+    from vwn.modules import relay, tunnels
+    from vwn.tui import tunnel_menu
+
+    cfg = tmp_path / "relay.json"
+    original = json.dumps({"protocol": "socks", "host": "1.2.3.4", "port": 1080})
+    cfg.write_text(original, encoding="utf-8")
+    monkeypatch.setattr(relay, "CONFIG", str(cfg))
+    monkeypatch.setattr(tunnels, "get_tunnel_mode_current", lambda tag: "OFF")
+    configured = []
+    monkeypatch.setattr(relay, "configure", lambda url: configured.append(url))
+    monkeypatch.setattr(tunnel_menu, "wait_key", lambda: None)
+    monkeypatch.setattr(tunnel_menu, "confirm", lambda text: False)
+    monkeypatch.setattr(builtins, "input", lambda *a: "socks5://5.6.7.8:1080")
+    _console_buf(monkeypatch, tunnel_menu)
+    tm, captured = _capture_tunnel_menu(monkeypatch)
+    tm.manage_tunnel("Relay", "", "relay", has_configure=True)
+    configure = dict(captured["build"])["Настроить"]
+
+    configure()
+    assert configured == []
+    assert cfg.read_text(encoding="utf-8") == original
+
+    monkeypatch.setattr(tunnel_menu, "confirm", lambda text: True)
+    configure()
+    assert configured == ["socks5://5.6.7.8:1080"]
+
+
+def test_tunnel_menu_warp_stopped_shown_not_active(monkeypatch):
+    from vwn.modules import tunnels, warp
+    from vwn.tui import tunnel_menu
+
+    monkeypatch.setattr(warp, "status", lambda: {
+        "method": "native", "active": False, "stopped": True})
+    monkeypatch.setattr(tunnels, "get_tunnel_mode_current", lambda tag: "Global")
+    buf = _console_buf(monkeypatch, tunnel_menu)
+    tm, captured = _capture_tunnel_menu(monkeypatch)
+    tm.manage_tunnel("WARP", "", "warp")
+    captured["render"]()
+    out = buf.getvalue()
+    assert "STOPPED" in out
+    assert "ACTIVE" not in out
+
+
+def test_tunnel_menu_mode_errors_stay_in_menu(monkeypatch):
+    from vwn.modules import tunnels, warp
+    from vwn.tui import tunnel_menu
+
+    monkeypatch.setattr(warp, "status", lambda: {
+        "method": "native", "active": True, "stopped": False})
+    monkeypatch.setattr(tunnels, "get_tunnel_mode_current", lambda tag: "OFF")
+    monkeypatch.setattr(tunnel_menu, "_switch_tunnel_mode",
+                        lambda tag, mode: (_ for _ in ()).throw(
+                            RuntimeError("boom")))
+    pauses = []
+    monkeypatch.setattr(tunnel_menu, "wait_key", lambda: pauses.append(1))
+    buf = _console_buf(monkeypatch, tunnel_menu)
+    tm, captured = _capture_tunnel_menu(monkeypatch)
+    tm.manage_tunnel("WARP", "", "warp")
+    dict(captured["build"])["Глобальный режим"]()
+    assert "boom" in buf.getvalue()
+    assert pauses
+
+
+def test_switch_mode_stopped_warp_clear_error(monkeypatch, tmp_path):
+    from vwn.core import config as vc
+    from vwn.tui import tunnel_menu
+
+    monkeypatch.setattr(vc, "XRAY_DIR", str(tmp_path))
+    vc.vwn_conf_set("WARP_STOPPED", "1")
+    with pytest.raises(RuntimeError, match="WARP остановлен"):
+        tunnel_menu._switch_tunnel_mode("warp", "Global")
+
+
+# ── Task 1.6c: TUI rebuild под mihomo не рестартит ядро дважды ─────
+
+def test_rebuild_configs_mihomo_no_extra_core_restart(monkeypatch):
+    from vwn.cores import refresh, registry
+    from vwn.tui import menu
+
+    calls = []
+
+    class Backend:
+        name = "mihomo"
+
+        def rebuild(self, refresh_ip=False):
+            calls.append(("rebuild", refresh_ip))
+
+    monkeypatch.setattr(registry, "get_core", lambda: Backend())
+    monkeypatch.setattr(refresh, "restart_active_services",
+                        lambda: calls.append("restart_active"))
+    monkeypatch.setattr(menu, "run_cmd",
+                        lambda cmd: calls.append(("cmd", tuple(cmd))))
+    monkeypatch.setattr(menu, "wait_key", lambda: None)
+    _console_buf(monkeypatch, menu)
+
+    menu._rebuild_configs()
+
+    assert ("rebuild", True) in calls
+    assert "restart_active" not in calls
+    assert ("cmd", ("nginx", "-t")) in calls
+    assert ("cmd", ("systemctl", "reload", "nginx")) in calls
+    assert not any(
+        isinstance(c, tuple) and c[0] == "cmd" and c[1][:2] == ("systemctl", "restart")
+        for c in calls)
+
+
+def test_rebuild_configs_xray_still_restarts_services(monkeypatch):
+    from vwn.cores import refresh, registry
+    from vwn.tui import menu
+
+    calls = []
+
+    class Backend:
+        name = "xray"
+
+        def rebuild(self, refresh_ip=False):
+            calls.append(("rebuild", refresh_ip))
+
+    monkeypatch.setattr(registry, "get_core", lambda: Backend())
+    monkeypatch.setattr(refresh, "restart_active_services",
+                        lambda: calls.append("restart_active"))
+    monkeypatch.setattr(menu, "run_cmd",
+                        lambda cmd: calls.append(("cmd", tuple(cmd))))
+    monkeypatch.setattr(menu, "wait_key", lambda: None)
+    _console_buf(monkeypatch, menu)
+
+    menu._rebuild_configs()
+
+    assert "restart_active" in calls
+    assert ("cmd", ("systemctl", "restart", "nginx")) in calls
+
+
+# ── Task 3.10: TUI пересборка подписок использует strict ────────────
+
+def test_users_menu_rebuild_subs_uses_strict_and_shows_fail(monkeypatch):
+    from vwn.modules import sub as sub_mod
+    from vwn.modules import users as usr
+    from vwn.tui import users_menu
+
+    calls = []
+
+    def strict_rebuild(*a, **kw):
+        calls.append(kw.get("strict"))
+        raise RuntimeError("Подписки не пересобраны: нет SERVER_IP")
+
+    monkeypatch.setattr(sub_mod, "rebuild_all_sub_files", strict_rebuild)
+    monkeypatch.setattr(usr, "init_users_file", lambda: None)
+    monkeypatch.setattr(usr, "list_users", lambda: [])
+    monkeypatch.setattr(users_menu, "wait_key", lambda: None)
+    buf = io.StringIO()
+    console = Console(file=buf, width=200, force_terminal=False)
+    monkeypatch.setattr(users_menu, "console", console)
+    monkeypatch.setattr(helpers, "console", console)
+    answers = iter(["7", "0"])
+    monkeypatch.setattr(builtins, "input", lambda *a: next(answers))
+
+    users_menu.manage_users()
+
+    out = buf.getvalue()
+    assert calls == [True]
+    assert "FAIL Пересборка подписок" in out
+    assert "Traceback" not in out
+
+
+def test_ensure_warp_ready_installs_and_continues(monkeypatch):
+    from vwn.core import shell
+    from vwn.modules import psiphon, warp
+    from vwn.tui import tunnel_menu
+
+    _console_buf(monkeypatch, tunnel_menu)
+    state = {"installed": False}
+    installed = []
+
+    def fake_install(method):
+        installed.append(method)
+        state["installed"] = True
+
+    monkeypatch.setattr(warp, "status",
+                        lambda: {"method": "native"} if state["installed"]
+                        else {"method": ""})
+    monkeypatch.setattr(warp, "install", fake_install)
+    monkeypatch.setattr(tunnel_menu, "confirm", lambda *a: True)
+    monkeypatch.setattr(psiphon, "_warp_port", lambda: 10808)
+    monkeypatch.setattr(shell, "port_listening", lambda p, *a, **k: True)
+
+    assert tunnel_menu._ensure_warp_ready() is True
+    assert installed == ["native"]
+
+
+def test_ensure_warp_ready_starts_stopped_warp_and_continues(monkeypatch):
+    from vwn.core import shell
+    from vwn.modules import psiphon, warp
+    from vwn.tui import tunnel_menu
+
+    _console_buf(monkeypatch, tunnel_menu)
+    state = {"stopped": True}
+    started = []
+
+    def fake_start():
+        started.append(1)
+        state["stopped"] = False
+
+    monkeypatch.setattr(
+        warp, "status",
+        lambda: {"method": "native", "stopped": state["stopped"],
+                 "active": not state["stopped"]})
+    monkeypatch.setattr(warp, "start", fake_start)
+    monkeypatch.setattr(tunnel_menu, "confirm", lambda *a: True)
+    monkeypatch.setattr(psiphon, "_warp_port", lambda: 10808)
+    monkeypatch.setattr(shell, "port_listening", lambda p, *a, **k: True)
+    monkeypatch.setattr(tunnel_menu.config, "vwn_conf_get",
+                        lambda k: "native" if k == "WARP_METHOD" else None)
+
+    assert tunnel_menu._ensure_warp_ready() is True
+    assert started == [1]

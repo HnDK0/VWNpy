@@ -4,10 +4,12 @@
 исполнения, чтобы её можно было тестировать без сервера.
 """
 
+import os
 from dataclasses import dataclass, field
 from typing import List
 
 from vwn.core import cert, config, shell, system
+from vwn.core.atomic import write_atomic
 from vwn.core.color import C, console
 from vwn.modules import sub, xray
 from vwn.core.validate import validate_domain, validate_port, validate_url
@@ -135,6 +137,9 @@ def validate_auto_options(opts: InstallOptions) -> None:
 
     if opts.psiphon_warp and opts.no_warp:
         raise ValueError("--psiphon-warp несовместим с --no-warp")
+    if opts.psiphon_warp:
+        # --psiphon-warp подразумевает установку Psiphon поверх WARP.
+        opts.psiphon = True
     if opts.core not in ("xray", "mihomo"):
         raise ValueError("--core: допустимо 'xray' или 'mihomo'")
 
@@ -160,21 +165,91 @@ def _vless_arg(opts: "InstallOptions") -> "bool | None":
     return not opts.no_vless_enc
 
 
+def _snapshot_file(path: str):
+    try:
+        with open(path, "rb") as fh:
+            content = fh.read()
+        mode = os.stat(path).st_mode & 0o7777
+        return content, mode
+    except OSError:
+        return None
+
+
+def _snapshot_core_state() -> dict:
+    paths = {config.vwn_conf_path(), config.NGINX_LOOPBACK_CONF,
+             config.NGINX_MAIN_CONF}
+    for name in config.XRAY_CONFIG_FILES:
+        base = os.path.join(config.XRAY_DIR, name)
+        paths.add(base)
+        paths.add(base + ".disabled")
+    for key in ("reality", "grpc", "xhttp", "ws"):
+        paths.add(os.path.join(config.MIHOMO_DIR, key, f"{key}.yaml"))
+    return {path: _snapshot_file(path) for path in paths}
+
+
+def _restore_core_state(snap: dict) -> None:
+    for path, entry in snap.items():
+        try:
+            if entry is None:
+                if os.path.exists(path):
+                    os.remove(path)
+                continue
+            if _snapshot_file(path) == entry:
+                continue
+            write_atomic(path, entry[0], mode=entry[1])
+        except OSError as exc:
+            print(f"warn: не удалось восстановить {path}: {exc}")
+
+
+def _old_core_services() -> tuple[list[str], str]:
+    from vwn.cores import registry
+
+    old_name = config.core_name()
+    backend = registry.get_core(old_name)
+    return list(registry.active_services(backend)), old_name
+
+
+def _stop_old_core_services(services: list[str]) -> None:
+    for svc in services:
+        shell.run(["systemctl", "stop", svc], check=False)
+        shell.run(["systemctl", "disable", svc], check=False)
+
+
 def _provision_core(opts: "InstallOptions") -> None:
     """Сгенерировать конфиги выбранного ядра."""
-    if opts.core == "xray":
-        xray.provision_configs(
-            opts.domain, opts.stub,
-            reality_port=opts.reality_port,
-            xhttp_mode=opts.xhttp_mode,
-            vless_encryption=_vless_arg(opts),
-            reality_mode=opts.reality_mode,
-        )
-        config.vwn_conf_set("CORE", "xray")
-        shell.run(["systemctl", "daemon-reload"], check=False)
-        return
+    from vwn.cores import registry
 
-    from vwn.cores import keystore, registry
+    old_services, old_name = _old_core_services()
+    snap = _snapshot_core_state()
+    try:
+        if not getattr(opts, "_old_services_stopped", False):
+            _stop_old_core_services(old_services)
+        config.vwn_conf_set("CORE", opts.core)
+        if opts.core == "xray":
+            xray.provision_configs(
+                opts.domain, opts.stub,
+                reality_port=opts.reality_port,
+                xhttp_mode=opts.xhttp_mode,
+                vless_encryption=_vless_arg(opts),
+                reality_mode=opts.reality_mode,
+            )
+            config.vwn_conf_set("CORE", "xray")
+            shell.run(["systemctl", "daemon-reload"], check=False)
+        else:
+            _provision_mihomo(opts, registry)
+        for svc in registry.active_services(registry.get_core(opts.core)):
+            shell.run(["systemctl", "enable", svc], check=False)
+    except BaseException:
+        _restore_core_state(snap)
+        config.vwn_conf_set("CORE", old_name)
+        for svc in old_services:
+            shell.run(["systemctl", "enable", svc], check=False)
+            shell.run(["systemctl", "start", svc], check=False)
+        raise
+
+
+def _provision_mihomo(opts: "InstallOptions", registry) -> None:
+    from vwn.cores import keystore
     from vwn.cores.base import ProvisionParams
 
     backend = registry.get_core("mihomo")
@@ -187,7 +262,11 @@ def _provision_core(opts: "InstallOptions") -> None:
     elif opts.no_vless_enc:
         decryption, encryption = "none", ""
     else:
-        decryption, encryption = backend.generate_vless_keypair()
+        decryption, encryption = backend.generate_vless_keypair(strict=True)
+        if not decryption or decryption == "none" or not encryption:
+            raise RuntimeError(
+                "mihomo: не удалось сгенерировать ключи VLESS Encryption "
+                "(используйте --no-vless-enc для отключения)")
 
     reality_mode = opts.reality_mode or config.vwn_conf_get("REALITY_MODE") or "xhttp"
     uuid_ = xray.generate_uuid()
@@ -242,6 +321,22 @@ def _provision_core(opts: "InstallOptions") -> None:
     shell.run(["systemctl", "daemon-reload"], check=False)
 
 
+def _install_psiphon_warp(country: str) -> None:
+    """Установить WARP (если нет), проверить порт и запустить Psiphon поверх WARP."""
+    from vwn.modules import psiphon, warp
+
+    if not (config.vwn_conf_get("WARP_METHOD") or ""):
+        warp.install("native")
+        if not (config.vwn_conf_get("WARP_METHOD") or ""):
+            raise RuntimeError("WARP не установлен — Psiphon поверх WARP не запущен")
+    port = psiphon._warp_port()
+    if not shell.port_listening(port):
+        raise RuntimeError(
+            f"WARP не готов: 127.0.0.1:{port} не слушает — Psiphon не запущен")
+    if not psiphon.install(country, tunnel_mode="warp"):
+        raise RuntimeError("Psiphon не запустился")
+
+
 def run_install(argv: "list | None" = None) -> None:
     console.print(f"{C['cyan']}=== VWNpy: установка ==={C['reset']}")
     if not shell.is_root():
@@ -272,7 +367,7 @@ def run_install(argv: "list | None" = None) -> None:
     packages = ("curl", "jq", "socat", "qrencode", "python3", "unzip",
                 "openssl", "e2fsprogs", "netcat-openbsd", "cron",
                 "gnupg2", "lsb-release", "software-properties-common",
-                "mmdb-bin", "iproute2")
+                "mmdb-bin", "iproute2", "iputils-ping", "dnsutils")
     task("Установка пакетов", lambda: system.install_packages(packages))
 
     # install_nginx() возвращает False при успешном no-op (уже установлен);
@@ -306,9 +401,6 @@ def run_install(argv: "list | None" = None) -> None:
     if opts.fail2ban:
         from vwn.modules.security import fail2ban_install
         task("Fail2Ban", fail2ban_install)
-    if opts.jail:
-        from vwn.modules.security import webjail_enable
-        task("WebJail (nginx)", webjail_enable)
     if not opts.ipv6:
         from vwn.modules.security import ipv6_disable
         task("Отключение IPv6", ipv6_disable)
@@ -317,10 +409,14 @@ def run_install(argv: "list | None" = None) -> None:
         task("CPU Guard", cpu_guard_enable)
 
     # ── Конфиги + сертификат + юниты + старт ──────────────────────────
-    task(
+    old_services, _ = _old_core_services()
+    _stop_old_core_services(old_services)
+    opts._old_services_stopped = True
+    provision_ok = task(
         "Генерация конфигов (Reality/gRPC/XHTTP + loopback-nginx + unit-файлы)",
         lambda: _provision_core(opts),
     )
+    opts._old_services_stopped = False
 
     task(
         f"SSL-сертификат ({opts.cert_method})",
@@ -339,21 +435,29 @@ def run_install(argv: "list | None" = None) -> None:
         users.add_user("default")
 
     task("Генерация подписок (sub_map + .txt + .html + .yaml)",
-         sub.rebuild_all_sub_files)
+         lambda: sub.rebuild_all_sub_files(strict=True))
 
     task("Проверка и перезагрузка nginx", shell.nginx_reload)
 
     from vwn.cores import registry
-    core_services = list(registry.active_services(registry.get_core(opts.core)))
+    core_services = []
+    if provision_ok:
+        core_services = list(
+            registry.active_services(registry.get_core(opts.core)))
     for svc in core_services + [config.NGINX_SERVICE]:
         task(f"Включение и старт {svc}",
              lambda s=svc: _enable_start(s))
 
+    # WebJail — после старта nginx (создан access.log)
+    if opts.jail:
+        from vwn.modules.security import webjail_enable
+        task("WebJail (nginx)", webjail_enable)
+
     # ── Туннели (после ядра/сертификата/старта — их outbound'ы попадают
     #    в конфиги активного ядра и маршрутизацию) ─────────────────────
     if opts.psiphon_warp:
-        from vwn.modules.psiphon import install as install_psiphon
-        task("Psiphon + WARP", lambda: install_psiphon(opts.psiphon_country, tunnel_mode="warp"))
+        task("Psiphon + WARP",
+             lambda: _install_psiphon_warp(opts.psiphon_country))
     elif opts.psiphon:
         from vwn.modules.psiphon import install as install_psiphon
         task("Psiphon tunnel", lambda: install_psiphon(opts.psiphon_country))
@@ -362,8 +466,15 @@ def run_install(argv: "list | None" = None) -> None:
         task("Удаление WARP", remove_warp)
 
     from vwn.cores import refresh
-    task("Применение туннелей (рестарт активного ядра)",
-         refresh.restart_active_services)
+
+    def _apply_tunnels() -> None:
+        # Под mihomo мутаторы туннелей уже синхронизировали state и
+        # перезапустили активные сервисы через refresh_if_mihomo().
+        if config.core_name() == "mihomo":
+            return
+        refresh.restart_active_services()
+
+    task("Применение туннелей (рестарт активного ядра)", _apply_tunnels)
 
     if failed:
         shell.die("Провалены шаги установки: " + "; ".join(failed))

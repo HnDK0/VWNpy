@@ -27,21 +27,39 @@ trap 'rm -rf "$TMP"' EXIT
 
 # ── Python-хелпер: маскирование и извлечение значений ───────────────
 cat > "$TMP/h.py" <<'PYEOF'
-import hashlib, json, re, sys
+import hashlib, json, os, re, sys
 
 UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 IPV4 = re.compile(r"\b(\d{1,3}\.\d{1,3})\.\d{1,3}\.\d{1,3}\b")
 KEEP_IP = ("127.", "0.0.0.0", "1.1.1.1", "9.9.9.9", "8.8.8.8", "1.0.0.1")
 SECRET_KEYS = {"id", "privateKey", "private_key", "publicKey", "password",
                "secretKey", "presharedKey", "preSharedKey", "shortIds", "email",
-               "pbk", "sid", "decryption", "encryption"}
+               "pbk", "sid", "decryption", "encryption", "username", "user", "pass"}
 
 
 def tag(p):
     return "<path len=%d #%s>" % (len(p), hashlib.sha1(p.encode()).hexdigest()[:6])
 
 
+def _load_mask_values():
+    path = os.environ.get("VWN_REPORT_MASK_FILE", "")
+    if not path:
+        return []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            vals = {line.rstrip("\n") for line in fh}
+    except OSError:
+        return []
+    return sorted((v for v in vals if len(v) >= 2 and v != "/"),
+                  key=len, reverse=True)
+
+
+MASK_VALUES = _load_mask_values()
+
+
 def scrub(text):
+    for value in MASK_VALUES:
+        text = text.replace(value, tag(value))
     text = UUID.sub("<uuid>", text)
 
     def ip(m):
@@ -56,7 +74,7 @@ def mask(o):
         for k, v in o.items():
             if k in SECRET_KEYS:
                 out[k] = "<hidden>"
-            elif k in ("path", "serviceName") and isinstance(v, str):
+            elif k in ("path", "serviceName", "ws-path", "grpc-service-name") and isinstance(v, str):
                 out[k] = tag(v)
             else:
                 out[k] = mask(v)
@@ -92,14 +110,59 @@ def yaml_get(path, key):
     return ""
 
 
+_YAML_PATH_KEYS = {"path", "ws-path", "grpc-service-name", "serviceName"}
+_YAML_SECRET_KEYS = {
+    "private-key", "decryption", "encryption", "uuid", "password",
+    "public-key", "short-id", "username", "pass", "servername", "serverName",
+    "secretKey", "presharedKey", "preSharedKey", "private_key", "publicKey",
+    "server-names",
+}
+_YAML_LINE = re.compile(
+    r"^(\s*(?:-\s+)?[\"']?([A-Za-z0-9_-]+)[\"']?\s*:\s*)(.*)$")
+
+
+def _yaml_unquote(value):
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        return value[1:-1]
+    return value
+
+
 def yaml_mask(path):
     try:
         text = open(path, encoding="utf-8", errors="replace").read()
     except OSError as e:
         return "не удалось прочитать %s: %s" % (path, e)
-    text = re.sub(r"(?m)^(\s*(?:private-key|decryption|encryption|uuid|password|public-key|short-id)\s*:).*$",
-                  r"\1 <hidden>", text)
-    text = UUID.sub("<uuid>", text)
+    out = []
+    secret_indent = None
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        indent = len(line) - len(stripped)
+        if secret_indent is not None:
+            if stripped.startswith("-") and indent > secret_indent:
+                out.append(line[:indent] + "- <hidden>")
+                continue
+            if not stripped or indent > secret_indent:
+                out.append(line)
+                continue
+            secret_indent = None
+        m = _YAML_LINE.match(line)
+        if m:
+            prefix, key, value = m.group(1), m.group(2), m.group(3).strip()
+            if key in _YAML_SECRET_KEYS:
+                if not value:
+                    secret_indent = indent
+                out.append(prefix + "<hidden>")
+                continue
+            if key in _YAML_PATH_KEYS:
+                inner = _yaml_unquote(value)
+                if inner and not inner.startswith("#"):
+                    out.append(prefix + "\"" + tag(inner) + "\"")
+                else:
+                    out.append(line)
+                continue
+        out.append(line)
+    text = UUID.sub("<uuid>", "\n".join(out))
     return scrub(text)
 
 
@@ -125,13 +188,51 @@ elif cmd == "json":
         print("не удалось прочитать %s: %s" % (sys.argv[2], e))
 elif cmd == "nginx":
     xd = sys.argv[3]
-    paths = {inbound_path(xd + "/grpc.json", "grpcSettings", "serviceName"),
-              inbound_path(xd + "/xhttp.json", "xhttpSettings"),
-              inbound_path(xd + "/ws.json", "wsSettings")} - {""}
+    core = sys.argv[4] if len(sys.argv) > 4 else "xray"
+    md = sys.argv[5] if len(sys.argv) > 5 else ""
+    if core == "mihomo":
+        paths = {
+            yaml_get(md + "/grpc/grpc.yaml", "grpc-service-name"),
+            yaml_get(md + "/xhttp/xhttp.yaml", "path"),
+            yaml_get(md + "/ws/ws.yaml", "ws-path"),
+        } - {""}
+    else:
+        paths = {inbound_path(xd + "/grpc.json", "grpcSettings", "serviceName"),
+                  inbound_path(xd + "/xhttp.json", "xhttpSettings"),
+                  inbound_path(xd + "/ws.json", "wsSettings")} - {""}
     txt = open(sys.argv[2], encoding="utf-8", errors="replace").read()
     for p in sorted(paths, key=len, reverse=True):
         txt = txt.replace(p, tag(p))
+
+    def _mask_loc(m):
+        loc = m.group(3)
+        if loc.startswith("<path"):
+            return m.group(0)
+        mod = (m.group(2) + " ") if m.group(2) else ""
+        return m.group(1) + mod + tag(loc) + m.group(4)
+
+    txt = re.sub(r"(?m)^(\s*location\s+)(?:(=|\^~|~\*?)\s+)?(\S+)(\s*\{)",
+                 _mask_loc, txt)
     print(scrub(txt))
+elif cmd == "nginxpaths":
+    try:
+        ntext = open(sys.argv[2], encoding="utf-8", errors="replace").read()
+    except OSError:
+        ntext = ""
+    vals = set()
+    for line in ntext.splitlines():
+        m = re.match(r"^\s*location\s+(?:(?:=|\^~|~\*?)\s+)?(\S+)", line)
+        if not m:
+            continue
+        raw = m.group(1)
+        if raw.startswith("<path") or raw == "/":
+            continue
+        if raw.startswith("^"):
+            raw = raw[1:]
+        if raw.startswith("/") and len(raw) >= 2:
+            vals.add(raw)
+    for v in sorted(vals):
+        print(v)
 elif cmd == "conf":
     allow = ("DOMAIN", "REALITY_MODE", "REALITY_XHTTP_MODE", "XHTTP_MODE", "REALITY_DEST",
              "REALITY_PORT", "DISABLED_PROTOCOLS", "CDN_MODE", "DNS_V4_PRIMARY",
@@ -156,6 +257,8 @@ elif cmd == "grpcsvc":
     print(inbound_path(sys.argv[2] + "/grpc.json", "grpcSettings", "serviceName"))
 elif cmd == "xhpath":
     print(inbound_path(sys.argv[2] + "/xhttp.json", "xhttpSettings"))
+elif cmd == "wspath":
+    print(inbound_path(sys.argv[2] + "/ws.json", "wsSettings"))
 elif cmd == "inconf":
     # совпадает ли путь xray с location в nginx
     p, f = sys.argv[2], sys.argv[3]
@@ -190,7 +293,8 @@ if [ "$CORE" = "mihomo" ]; then
 else
     GRPC_SVC="$(H grpcsvc "$XD")"
     XH_PATH="$(H xhpath "$XD")"
-    WS_PATH="$(H inbound_path "$XD/ws.json" wsSettings 2>/dev/null || true)"
+    WS_PATH="$(H wspath "$XD")"
+
 fi
 VE="$(H get "$XD/vwn.conf" VLESS_ENCRYPTION)"
 DISABLED="$(H get "$XD/vwn.conf" DISABLED_PROTOCOLS)"
@@ -198,6 +302,13 @@ case ",$DISABLED," in *,grpc,*) GRPC_SVC="";; esac
 case ",$DISABLED," in *,xhttp,*) XH_PATH="";; esac
 GRPC_NGX="$(H inconf "${GRPC_SVC:+/$GRPC_SVC}" "$NGX_CONF")"
 XH_NGX="$(H inconf "$XH_PATH" "$NGX_CONF")"
+MASK_FILE="$TMP/mask.txt"
+H nginxpaths "$NGX_CONF" > "$MASK_FILE" 2>/dev/null || true
+for v in "$GRPC_SVC" "$XH_PATH" "$WS_PATH" \
+         "$(H get "$XD/vwn.conf" REALITY_XHTTP_PATH)"; do
+    [ -n "$v" ] && printf '%s\n' "$v" >> "$MASK_FILE"
+done
+export VWN_REPORT_MASK_FILE="$MASK_FILE"
 
 # gRPC-проба: POST application/grpc на /<service>/Tun; 200 = дошло до Xray
 GRPC_HDRS=(-X POST -H 'content-type: application/grpc' --data-binary '')
@@ -253,7 +364,7 @@ else
     done
 fi
 printf '\n--- %s ---\n' "$NGX_CONF"
-H nginx "$NGX_CONF" "$XD"
+H nginx "$NGX_CONF" "$XD" "$CORE" "$MD"
 echo
 echo "serviceName gRPC из xray есть в nginx location: $GRPC_NGX"
 echo "путь XHTTP из xray есть в nginx location: $XH_NGX"

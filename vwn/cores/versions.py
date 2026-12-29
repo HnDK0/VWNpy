@@ -145,7 +145,14 @@ def rollback_mihomo(dest: "str | None" = None) -> str:
     latest = max(candidates, key=os.path.getmtime)
     prefix = os.path.basename(dest) + "."
     version = os.path.basename(latest)[len(prefix):]
-    shutil.copy2(latest, dest)
-    os.chmod(dest, 0o755)
+    fd, tmp = tempfile.mkstemp(prefix="mihomo.", dir=os.path.dirname(dest))
+    try:
+        with open(latest, "rb") as src, os.fdopen(fd, "wb") as dst:
+            shutil.copyfileobj(src, dst)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, dest)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
     config.vwn_conf_set("MIHOMO_VERSION", version)
     return version

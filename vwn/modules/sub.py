@@ -6,6 +6,7 @@ REALITY_DEST, REALITY_PORT, REALITY_PUBKEY, SHORT_ID, XHTTP_MODE) для пос�
 
 import base64
 import json
+import logging
 import os
 import re
 import secrets
@@ -16,9 +17,24 @@ from pathlib import Path
 
 from vwn.core import config, render
 from vwn.core.atomic import write_atomic
+from vwn.core.validate import validate_domain
 from vwn.modules import users
 
+_logger = logging.getLogger(__name__)
+
 SUB_DIR = "/usr/local/etc/xray/sub"
+
+
+def _resolve_conf_domain(raw: "str | None") -> str:
+    """DOMAIN из vwn.conf: legacy-мусор → example.com с записью в conf."""
+    if not raw:
+        return ""
+    try:
+        return validate_domain(raw)
+    except ValueError:
+        _logger.warning("DOMAIN=%r некорректен — используется example.com", raw)
+        config.vwn_conf_set("DOMAIN", "example.com")
+        return "example.com"
 
 
 def _reality_xhttp_mode(mode: str) -> str:
@@ -165,11 +181,11 @@ def _cdn_name(base: str, i: int, host: str) -> str:
 
 
 def sub_filename(label: str, token: str) -> str:
-    return f"{safe_label(label)}_{token}.txt"
+    return users._sub_path_name(label, token, "txt")
 
 
 def html_filename(label: str, token: str) -> str:
-    return f"{safe_label(label)}_{token}.html"
+    return users._sub_path_name(label, token, "html")
 
 
 def generate_token(length: int = 32) -> str:
@@ -177,13 +193,13 @@ def generate_token(length: int = 32) -> str:
 
 
 def write_sub_file(output_dir: str, label: str, token: str, lines: list[str]) -> str:
+    filename = sub_filename(label, token)
+    safe = users.validate_sub_label(label)
     os.makedirs(output_dir, exist_ok=True)
-    safe = safe_label(label)
     if safe:
         for f in os.listdir(output_dir):
             if users.is_sub_file_for(f, safe):
                 os.remove(os.path.join(output_dir, f))
-    filename = sub_filename(label, token)
     path = os.path.join(output_dir, filename)
     raw = "\n".join(lines)
     b64 = base64.b64encode(raw.encode()).decode()
@@ -415,8 +431,7 @@ def _yaml_str(val) -> str:
     s = str(val)
     reserved = {"y", "n", "yes", "no", "true", "false", "on", "off", "null", "~"}
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", s) or s.lower() in reserved:
-        escaped = s.replace("\\", "\\\\").replace('"', '\\"')
-        return f'"{escaped}"'
+        return json.dumps(s, ensure_ascii=False)
     return s
 
 
@@ -426,18 +441,18 @@ def generate_mihomo_yaml(proxies: list[dict]) -> str:
     lines = ["proxies:"]
     for p in proxies:
         lines.append(f"  - name: {_yaml_str(p['name'])}")
-        lines.append(f"    type: {p['type']}")
+        lines.append(f"    type: {_yaml_str(p['type'])}")
         lines.append(f"    server: {_yaml_str(p['server'])}")
-        lines.append(f"    port: {p['port']}")
-        lines.append(f"    uuid: {p['uuid']}")
+        lines.append(f"    port: {_yaml_str(p['port'])}")
+        lines.append(f"    uuid: {_yaml_str(p['uuid'])}")
         lines.append(f"    udp: {str(p.get('udp', True)).lower()}")
         if "flow" in p:
-            lines.append(f"    flow: {p['flow']}")
+            lines.append(f"    flow: {_yaml_str(p['flow'])}")
         if "encryption" in p:
-            lines.append(f'    encryption: "{p["encryption"]}"')
+            lines.append(f"    encryption: {_yaml_str(p['encryption'])}")
         lines.append(f"    tls: {str(p.get('tls', True)).lower()}")
-        lines.append(f"    servername: {p['servername']}")
-        lines.append(f"    client-fingerprint: {p.get('client-fingerprint', 'chrome')}")
+        lines.append(f"    servername: {_yaml_str(p['servername'])}")
+        lines.append(f"    client-fingerprint: {_yaml_str(p.get('client-fingerprint', 'chrome'))}")
         def _emit(key, value, indent):
             if isinstance(value, dict):
                 lines.append(" " * indent + f"{key}:")
@@ -471,9 +486,8 @@ def generate_mihomo_yaml(proxies: list[dict]) -> str:
 
 
 def write_sub_yaml(output_dir: str, label: str, token: str, proxies: list[dict]) -> str:
+    filename = users._sub_path_name(label, token, "yaml")
     os.makedirs(output_dir, exist_ok=True)
-    safe = safe_label(label)
-    filename = f"{safe}_{token}.yaml"
     path = os.path.join(output_dir, filename)
     content = generate_mihomo_yaml(proxies)
     write_atomic(path, content, mode=0o644)
@@ -669,6 +683,17 @@ def build_user_sub_file(
     cdn_hosts: "list[str] | None" = None,
 ) -> None:
     """Сгенерировать .txt (base64) и .html для одного пользователя."""
+    try:
+        domain = validate_domain(domain or "")
+    except ValueError:
+        conf_domain = config.vwn_conf_get("DOMAIN") or ""
+        if domain and domain == conf_domain:
+            domain = _resolve_conf_domain(domain)
+        else:
+            raise
+    txt_name = sub_filename(label, token)
+    yaml_name = users._sub_path_name(label, token, "yaml")
+    html_name = users._sub_path_name(label, token, "html")
     if output_dir is None:
         output_dir = SUB_DIR
     os.makedirs(output_dir, exist_ok=True)
@@ -775,10 +800,9 @@ def build_user_sub_file(
     )
     write_sub_yaml(output_dir, label, token, proxies)
 
-    sub_url = f"https://{domain}/sub/{sub_filename(label, token)}"
-    safe = safe_label(label)
-    sub_yaml_url = f"https://{domain}/sub/{safe}_{token}.yaml"
-    html_path = os.path.join(output_dir, f"{safe}_{token}.html")
+    sub_url = f"https://{domain}/sub/{txt_name}"
+    sub_yaml_url = f"https://{domain}/sub/{yaml_name}"
+    html_path = os.path.join(output_dir, html_name)
 
     template_path = template_dir or os.path.join(
         os.path.dirname(__file__), "..", "data", "user_page.html"
@@ -902,13 +926,17 @@ def rebuild_all_sub_files(
     output_dir: str = SUB_DIR,
     template_dir: "str | None" = None,
     refresh_ip: bool = False,
+    strict: bool = False,
 ) -> int:
     """Пересобрать подписки для всех пользователей из users.conf.
 
     При refresh_ip=True заново определяет внешний IP и флаг страны.
     Возвращает количество обработанных пользователей.
+    strict=True: отсутствие DOMAIN/SERVER_IP/users.conf → RuntimeError;
+    strict=False (внутренние вызовы): warning в stderr и 0.
+    users.conf не создаётся неявно: 0 при существующем файле без пользователей.
     """
-    domain = get_conf_or_none("DOMAIN")
+    domain = _resolve_conf_domain(get_conf_or_none("DOMAIN"))
     server_ip = get_conf_or_none("SERVER_IP")
     if refresh_ip:
         try:
@@ -921,12 +949,17 @@ def rebuild_all_sub_files(
             pass
         users.get_cached_flag(force_refresh=True)
     if not domain or not server_ip:
-        print("Подписки не пересобраны: нет DOMAIN или SERVER_IP", file=sys.stderr)
+        msg = "Подписки не пересобраны: нет DOMAIN или SERVER_IP"
+        if strict:
+            raise RuntimeError(msg)
+        print(msg, file=sys.stderr)
         return 0
 
-    users.init_users_file()
     if not os.path.isfile(users.USERS_FILE):
-        print("Подписки не пересобраны: нет users.conf", file=sys.stderr)
+        msg = "Подписки не пересобраны: нет users.conf"
+        if strict:
+            raise RuntimeError(msg)
+        print(msg, file=sys.stderr)
         return 0
 
     write_sub_map(config.NGINX_CONF_DIR)
@@ -945,6 +978,12 @@ def rebuild_all_sub_files(
         cdn_hosts = cdn_mod.top_ips(connect_host, files=cdn_mod.read_top_files())
     count = 0
     for u in users.list_users():
+        try:
+            users.sub_filename(u["label"], u["token"])
+        except ValueError as exc:
+            print(f"Подписки: пользователь {u['label']!r} пропущен: {exc}",
+                  file=sys.stderr)
+            continue
         build_user_sub_file(u["uuid"], u["label"], u["token"],
                             domain, server_ip,
                             output_dir=output_dir, template_dir=template_dir,
@@ -952,7 +991,7 @@ def rebuild_all_sub_files(
                             connect_host=connect_host, cdn_hosts=cdn_hosts)
         count += 1
     if count == 0:
-        print("Подписки не пересобраны: нет пользователей", file=sys.stderr)
+        _logger.warning("Подписки: пользователей нет — пересобирать нечего")
     return count
 
 

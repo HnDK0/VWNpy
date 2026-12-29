@@ -15,13 +15,13 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
 from vwn.core import config, shell
 from vwn.core.atomic import write_atomic
 from vwn.modules._outbound import read_cfg
-from vwn.cores.refresh import restart_active_services
 
 WGCF_BIN = "/usr/local/bin/wgcf"
 WGCF_WORKDIR = "/etc/wgcf"
@@ -69,7 +69,24 @@ def _xray_config_paths() -> list[str]:
     return [p for p in _paths() if os.path.exists(p)]
 
 
-def _remove_outbound(method: str = "") -> None:
+def _active_config_paths() -> list[str]:
+    from vwn.modules._outbound import _active_paths
+    return [p for p in _active_paths() if os.path.exists(p)]
+
+
+def _apply_config_paths() -> list[str]:
+    """Активные конфиги; если активных нет — существующие .disabled/runtime."""
+    active = _active_config_paths()
+    return active if active else _xray_config_paths()
+
+
+def _finish_change() -> None:
+    from vwn.cores.refresh import after_xray_config_change, restart_active_services
+    if not after_xray_config_change():
+        restart_active_services()
+
+
+def _remove_outbound(method: str = "", notify: bool = True) -> None:
     tag = _tag_for_method(method) if method else ""
     for path in _xray_config_paths():
         cfg = read_cfg(path)
@@ -83,17 +100,23 @@ def _remove_outbound(method: str = "") -> None:
                                if not _is_warp_tag(o.get("tag", ""))]
         cfg["inbounds"] = [i for i in cfg.get("inbounds", [])
                           if i.get("tag") != SOCKS_TAG]
+        if "listeners" in cfg:
+            cfg["listeners"] = [l for l in cfg.get("listeners") or []
+                               if l.get("tag") != SOCKS_TAG
+                               and l.get("name") != SOCKS_TAG]
         routing = cfg.setdefault("routing", {})
         routing["rules"] = [r for r in routing.get("rules", [])
                             if not _is_warp_routing(r)]
         write_atomic(path, json.dumps(cfg, indent=2, ensure_ascii=False))
-    from vwn.cores.refresh import after_xray_config_change
-    after_xray_config_change()
+    if notify:
+        from vwn.cores.refresh import after_xray_config_change
+        after_xray_config_change()
 
 
-def _add_routing_rule_if_missing(tag: str, mode: str = "Global") -> None:
+def _add_routing_rule_if_missing(tag: str, mode: str = "Global",
+                                 notify: bool = True) -> None:
     from vwn.modules.tunnels import insert_before_catchall
-    for path in _xray_config_paths():
+    for path in _apply_config_paths():
         cfg = read_cfg(path)
         if cfg is None:
             continue
@@ -113,8 +136,9 @@ def _add_routing_rule_if_missing(tag: str, mode: str = "Global") -> None:
             insert_before_catchall(rules, {"type": "field", "domain": domains_json, "outboundTag": tag})
         cfg["routing"]["rules"] = rules
         write_atomic(path, json.dumps(cfg, indent=2, ensure_ascii=False))
-    from vwn.cores.refresh import after_xray_config_change
-    after_xray_config_change()
+    if notify:
+        from vwn.cores.refresh import after_xray_config_change
+        after_xray_config_change()
 
 
 # ── Method A: native (wgcf → Xray WireGuard) ──────────────────────
@@ -140,11 +164,11 @@ def _install_wgcf() -> None:
     os.chmod(WGCF_BIN, 0o755)
 
 
-def _generate_keys() -> dict[str, str]:
+def _generate_keys(force_new: bool = False) -> dict[str, str]:
     if not os.path.exists(WGCF_BIN):
         _install_wgcf()
     keys = {}
-    if os.path.exists(WARP_KEYS_FILE):
+    if not force_new and os.path.exists(WARP_KEYS_FILE):
         with open(WARP_KEYS_FILE) as f:
             for line in f:
                 line = line.strip()
@@ -154,6 +178,7 @@ def _generate_keys() -> dict[str, str]:
         if keys.get("WARP_PRIVATE_KEY"):
             return keys
     os.makedirs(WGCF_WORKDIR, exist_ok=True)
+    os.chmod(WGCF_WORKDIR, 0o700)
     cwd = os.getcwd()
     os.chdir(WGCF_WORKDIR)
     try:
@@ -171,6 +196,10 @@ def _generate_keys() -> dict[str, str]:
         prof = Path(WGCF_WORKDIR) / "wgcf-profile.conf"
         if not prof.exists():
             raise RuntimeError("wgcf-profile.conf not created")
+        for f in ("wgcf-account.toml", "wgcf-profile.conf"):
+            p = Path(WGCF_WORKDIR) / f
+            if p.exists():
+                os.chmod(p, 0o600)
         text = prof.read_text()
         private_key = re.search(r"^PrivateKey\s*=\s*(\S+)", text, re.M)
         addresses = re.findall(r"^Address\s*=\s*(\S+)", text, re.M)
@@ -183,11 +212,9 @@ def _generate_keys() -> dict[str, str]:
                 ipv4 = a
         pk = private_key.group(1) if private_key else ""
         keys = {"WARP_PRIVATE_KEY": pk, "WARP_IPV4": ipv4 or "172.16.0.2", "WARP_IPV6": ipv6}
-        os.makedirs(os.path.dirname(WARP_KEYS_FILE), exist_ok=True)
-        with open(WARP_KEYS_FILE, "w") as f:
-            for k, v in keys.items():
-                f.write(f"{k}={v}\n")
-        os.chmod(WARP_KEYS_FILE, 0o600)
+        write_atomic(WARP_KEYS_FILE,
+                     "".join(f"{k}={v}\n" for k, v in keys.items()),
+                     mode=0o600)
         return keys
     finally:
         os.chdir(cwd)
@@ -220,20 +247,33 @@ def _pick_endpoint(prefer_port: int = 2408) -> str:
 
 def _apply_socks_inbound(path: str, port: int = 10808, warp_tag: str = "") -> None:
     """Добавить SOCKS inbound + routing rule в конфиг Xray."""
-    WARP_SOCKS_PORTS = {10808, 10809}
     cfg = read_cfg(path)
     if cfg is None:
         return
-    socks_inbound = {
-        "listen": "127.0.0.1", "port": port,
-        "protocol": "socks", "settings": {"udp": True},
-        "tag": SOCKS_TAG,
-    }
-    cfg.setdefault("inbounds", [])
-    cfg["inbounds"] = [i for i in cfg["inbounds"]
-                       if i.get("tag") != SOCKS_TAG
-                       or i.get("port") not in WARP_SOCKS_PORTS]
-    cfg["inbounds"].append(socks_inbound)
+    if config.core_name() == "mihomo":
+        # В mihomo state/runtime listener хранится в нормализованном виде.
+        listeners = [l for l in cfg.get("listeners") or []
+                     if l.get("tag") != SOCKS_TAG
+                     and l.get("name") != SOCKS_TAG]
+        listeners.append({
+            "tag": SOCKS_TAG, "protocol": "socks",
+            "listen": "127.0.0.1", "port": port,
+        })
+        cfg["listeners"] = listeners
+        if cfg.get("inbounds"):
+            cfg["inbounds"] = [i for i in cfg["inbounds"]
+                               if i.get("tag") != SOCKS_TAG]
+    else:
+        socks_inbound = {
+            "listen": "127.0.0.1", "port": port,
+            "protocol": "socks", "settings": {"udp": True},
+            "tag": SOCKS_TAG,
+        }
+        cfg.setdefault("inbounds", [])
+        cfg["inbounds"] = [i for i in cfg["inbounds"]
+                           if i.get("tag") != SOCKS_TAG
+                           or i.get("port") not in {10808, 10809}]
+        cfg["inbounds"].append(socks_inbound)
     rules = cfg.setdefault("routing", {}).setdefault("rules", [])
     rules = [r for r in rules if r.get("inboundTag") != [SOCKS_TAG]]
     rules.insert(0, {"type": "field", "inboundTag": [SOCKS_TAG], "outboundTag": warp_tag})
@@ -241,7 +281,8 @@ def _apply_socks_inbound(path: str, port: int = 10808, warp_tag: str = "") -> No
     write_atomic(path, json.dumps(cfg, indent=2, ensure_ascii=False))
 
 
-def _apply_native_outbound(private_key: str, ipv4: str, endpoint: str) -> None:
+def _apply_native_outbound(private_key: str, ipv4: str, endpoint: str,
+                           notify: bool = True) -> None:
     tag = _tag_for_method("native")
     outbound = {
         "tag": tag, "protocol": "wireguard",
@@ -252,7 +293,7 @@ def _apply_native_outbound(private_key: str, ipv4: str, endpoint: str) -> None:
             "mtu": 1280,
         },
     }
-    paths = _xray_config_paths()
+    paths = _apply_config_paths()
     for path in paths:
         cfg = read_cfg(path)
         if cfg is None:
@@ -263,8 +304,9 @@ def _apply_native_outbound(private_key: str, ipv4: str, endpoint: str) -> None:
         write_atomic(path, json.dumps(cfg, indent=2, ensure_ascii=False))
     if paths:
         _apply_socks_inbound(paths[0], 10808, tag)
-    from vwn.cores.refresh import after_xray_config_change
-    after_xray_config_change()
+    if notify:
+        from vwn.cores.refresh import after_xray_config_change
+        after_xray_config_change()
 
 
 def install_native() -> None:
@@ -277,15 +319,17 @@ def install_native() -> None:
     print("  Endpoint...")
     endpoint = _pick_endpoint()
     print(f"  {endpoint}")
-    _apply_native_outbound(keys["WARP_PRIVATE_KEY"], keys["WARP_IPV4"], endpoint)
+    _apply_native_outbound(keys["WARP_PRIVATE_KEY"], keys["WARP_IPV4"], endpoint,
+                           notify=False)
     config.vwn_conf_set("WARP_METHOD", "native")
     config.vwn_conf_set("WARP_ENDPOINT", endpoint)
-    restart_active_services()
+    config.vwn_conf_del("WARP_STOPPED")
+    _finish_change()
     print("  WARP (native) installed")
 
 
-def remove_native() -> None:
-    _remove_outbound("native")
+def remove_native(notify: bool = True) -> None:
+    _remove_outbound("native", notify=notify)
     for f in (WARP_KEYS_FILE, WGCF_BIN):
         if os.path.exists(f):
             os.remove(f)
@@ -532,10 +576,7 @@ Endpoint = {host}:{port}
 AllowedIPs = 0.0.0.0/0
 PersistentKeepalive = 25
 """
-    os.makedirs(os.path.dirname(AWG_CONF), exist_ok=True)
-    with open(AWG_CONF, "w") as f:
-        f.write(conf)
-    os.chmod(AWG_CONF, 0o600)
+    write_atomic(AWG_CONF, conf, mode=0o600)
 
 
 def _create_awg_systemd() -> None:
@@ -553,19 +594,18 @@ ExecStop={AWG_QUICK_BIN} down {AWG_CONF}
 [Install]
 WantedBy=multi-user.target
 """
-    with open(AWG_SERVICE_FILE, "w") as f:
-        f.write(unit)
+    write_atomic(AWG_SERVICE_FILE, unit, mode=0o644)
     shell.run(["systemctl", "daemon-reload"], check=False)
 
 
-def _apply_amnezia_outbound() -> None:
+def _apply_amnezia_outbound(notify: bool = True) -> None:
     tag = _tag_for_method("amnezia")
     outbound = {
         "tag": tag, "protocol": "freedom",
         "settings": {},
         "streamSettings": {"sockopt": {"interface": AWG_IFACE}},
     }
-    paths = _xray_config_paths()
+    paths = _apply_config_paths()
     for path in paths:
         cfg = read_cfg(path)
         if cfg is None:
@@ -576,8 +616,9 @@ def _apply_amnezia_outbound() -> None:
         write_atomic(path, json.dumps(cfg, indent=2, ensure_ascii=False))
     if paths:
         _apply_socks_inbound(paths[0], 10809, tag)
-    from vwn.cores.refresh import after_xray_config_change
-    after_xray_config_change()
+    if notify:
+        from vwn.cores.refresh import after_xray_config_change
+        after_xray_config_change()
 
 
 def _download_amneziawg_go() -> None:
@@ -614,14 +655,15 @@ def install_amnezia() -> None:
     # ponytail: проверяем что интерфейс действительно поднят
     if not _check_tunnel_alive("amnezia"):
         raise RuntimeError(f"Интерфейс {AWG_IFACE} не появился после запуска {AWG_SERVICE}")
-    _apply_amnezia_outbound()
+    _apply_amnezia_outbound(notify=False)
     config.vwn_conf_set("WARP_METHOD", "amnezia")
     config.vwn_conf_set("WARP_ENDPOINT", endpoint)
-    restart_active_services()
+    config.vwn_conf_del("WARP_STOPPED")
+    _finish_change()
     print("  WARP (AmneziaWG) installed")
 
 
-def remove_amnezia() -> None:
+def remove_amnezia(notify: bool = True) -> None:
     shell.run(["systemctl", "stop", AWG_SERVICE], check=False)
     shell.run(["systemctl", "disable", AWG_SERVICE], check=False)
     for f in (AWG_SERVICE_FILE, AWG_CONF):
@@ -631,7 +673,7 @@ def remove_amnezia() -> None:
         if os.path.exists(b):
             os.remove(b)
     shell.run(["systemctl", "daemon-reload"], check=False)
-    _remove_outbound("amnezia")
+    _remove_outbound("amnezia", notify=notify)
     config.vwn_conf_del("AWG_MODE")
 
 
@@ -641,17 +683,26 @@ def _install_warp_svc() -> None:
     if shutil.which("warp-cli"):
         return
     shell.run(["apt-get", "update"], timeout=60, check=False)
-    shell.run(["curl", "-fL",
-        "https://pkg.cloudflareclient.com/pubkey.gpg", "-o",
-        "/tmp/cloudflare-warp.gpg.asc"], timeout=30, check=False)
-    shell.run(["gpg", "--yes", "--dearmor", "-o",
-        "/usr/share/keyrings/cloudflare-warp.gpg",
-        "/tmp/cloudflare-warp.gpg.asc"], timeout=10, check=False)
-    os.makedirs("/etc/apt/sources.list.d", exist_ok=True)
+    fd, key_tmp = tempfile.mkstemp(prefix="cloudflare-warp-", suffix=".asc")
+    os.close(fd)
+    try:
+        shell.run(["curl", "-fL",
+            "https://pkg.cloudflareclient.com/pubkey.gpg", "-o",
+            key_tmp], timeout=30, check=False)
+        shell.run(["gpg", "--yes", "--dearmor", "-o",
+            "/usr/share/keyrings/cloudflare-warp.gpg",
+            key_tmp], timeout=10, check=False)
+    finally:
+        try:
+            os.remove(key_tmp)
+        except OSError:
+            pass
     lsb = (shell.run(["lsb_release", "-cs"], capture=True, check=False).stdout or "jammy").strip()
-    with open("/etc/apt/sources.list.d/cloudflare-client.list", "w") as f:
-        f.write(f"deb [arch=amd64 signed-by=/usr/share/keyrings/cloudflare-warp.gpg] "
-                f"https://pkg.cloudflareclient.com/ {lsb} main\n")
+    write_atomic(
+        "/etc/apt/sources.list.d/cloudflare-client.list",
+        f"deb [arch=amd64 signed-by=/usr/share/keyrings/cloudflare-warp.gpg] "
+        f"https://pkg.cloudflareclient.com/ {lsb} main\n",
+        mode=0o644)
     shell.run(["apt-get", "update"], timeout=60, check=False)
     r = shell.run(["apt-get", "install", "-y", "cloudflare-warp"], timeout=120, check=False)
     if r.returncode != 0 or not shutil.which("warp-cli"):
@@ -688,14 +739,14 @@ def _config_warp_svc() -> None:
     shell.run(["systemctl", "enable", "warp-svc"], check=False)
 
 
-def _apply_warp_svc_outbound() -> None:
+def _apply_warp_svc_outbound(notify: bool = True) -> None:
     tag = _tag_for_method("warp-svc")
     outbound = {
         "tag": tag, "protocol": "freedom",
         "settings": {},
         "streamSettings": {"sockopt": {"dialerProxy": "socks5://127.0.0.1:40000"}},
     }
-    for path in _xray_config_paths():
+    for path in _apply_config_paths():
         cfg = read_cfg(path)
         if cfg is None:
             continue
@@ -703,8 +754,9 @@ def _apply_warp_svc_outbound() -> None:
         cfg["outbounds"] = [o for o in cfg["outbounds"] if o.get("tag") != tag]
         cfg["outbounds"].append(outbound)
         write_atomic(path, json.dumps(cfg, indent=2, ensure_ascii=False))
-    from vwn.cores.refresh import after_xray_config_change
-    after_xray_config_change()
+    if notify:
+        from vwn.cores.refresh import after_xray_config_change
+        after_xray_config_change()
 
 
 def install_warp_svc() -> None:
@@ -716,13 +768,14 @@ def install_warp_svc() -> None:
     if not _check_tunnel_alive("warp-svc"):
         print("  Warning: warp-svc may not be connected, check 'warp-cli status'")
     print("  Applying Xray outbound...")
-    _apply_warp_svc_outbound()
+    _apply_warp_svc_outbound(notify=False)
     config.vwn_conf_set("WARP_METHOD", "warp-svc")
-    restart_active_services()
+    config.vwn_conf_del("WARP_STOPPED")
+    _finish_change()
     print("  WARP (warp-svc) installed")
 
 
-def remove_warp_svc() -> None:
+def remove_warp_svc(notify: bool = True) -> None:
     shell.run(["warp-cli", "disconnect"], check=False)
     shell.run(["systemctl", "stop", "warp-svc"], check=False)
     shell.run(["systemctl", "disable", "warp-svc"], check=False)
@@ -731,7 +784,7 @@ def remove_warp_svc() -> None:
               "/usr/share/keyrings/cloudflare-warp.gpg"):
         if os.path.exists(f):
             os.remove(f)
-    _remove_outbound("warp-svc")
+    _remove_outbound("warp-svc", notify=notify)
 
 
 # ── Unified API ────────────────────────────────────────────────────
@@ -756,11 +809,12 @@ def install(method: str = "native") -> None:
 def remove() -> None:
     cur = config.vwn_conf_get("WARP_METHOD") or ""
     remover = _METHODS.get(cur, (None, remove_native))[1]
-    remover()
+    remover(notify=False)
     config.vwn_conf_del("WARP_METHOD")
     config.vwn_conf_del("WARP_ENDPOINT")
     config.vwn_conf_del("WARP_TUNNEL_MODE")
-    restart_active_services()
+    config.vwn_conf_del("WARP_STOPPED")
+    _finish_change()
     print("  WARP removed")
 
 
@@ -774,16 +828,16 @@ def stop() -> None:
     if not method:
         print("  WARP не настроен")
         return
-    tag = _tag_for_method(method)
     if method == "native":
         pass  # ponytail: native — kernel wireguard, нет сервиса для остановки
     elif method == "amnezia":
         shell.run(["systemctl", "stop", AWG_SERVICE], check=False)
     elif method == "warp-svc":
         shell.run(["warp-cli", "disconnect"], check=False)
-    _remove_outbound(method)
+    _remove_outbound(method, notify=False)
+    config.vwn_conf_set("WARP_STOPPED", "1")
     # ponytail: WARP_TUNNEL_MODE НЕ удаляем — start() восстановит routing
-    restart_active_services()
+    _finish_change()
     print(f"  WARP ({method}) остановлен — ключи и конфиг сохранены")
 
 
@@ -799,7 +853,8 @@ def start() -> None:
         if not keys or not endpoint:
             print("  Ключи WARP не найдены, переустановите WARP")
             return
-        _apply_native_outbound(keys["WARP_PRIVATE_KEY"], keys["WARP_IPV4"], endpoint)
+        _apply_native_outbound(keys["WARP_PRIVATE_KEY"], keys["WARP_IPV4"],
+                               endpoint, notify=False)
     elif method == "amnezia":
         if not shell.service_active(AWG_SERVICE):
             shell.run(["systemctl", "start", AWG_SERVICE], check=False, timeout=30)
@@ -807,16 +862,17 @@ def start() -> None:
         if not _check_tunnel_alive("amnezia"):
             print(f"  Интерфейс {AWG_IFACE} не поднялся")
             return
-        _apply_amnezia_outbound()
+        _apply_amnezia_outbound(notify=False)
     elif method == "warp-svc":
         shell.run(["warp-cli", "connect"], check=False)
         time.sleep(5)
-        _apply_warp_svc_outbound()
+        _apply_warp_svc_outbound(notify=False)
     tag = _tag_for_method(method)
     mode = config.vwn_conf_get("WARP_TUNNEL_MODE") or ""
     if mode and _check_tunnel_alive(method):
-        _add_routing_rule_if_missing(tag, mode)
-    restart_active_services()
+        _add_routing_rule_if_missing(tag, mode, notify=False)
+    config.vwn_conf_del("WARP_STOPPED")
+    _finish_change()
     print(f"  WARP ({method}) запущен")
 
 
@@ -838,21 +894,30 @@ def _check_tunnel_alive(method: str) -> bool:
 
 def reapply_warp() -> None:
     """Повторно применить WARP outbound ко всем конфигам (после provision)."""
+    from vwn.core import config as _cfg
+    from vwn.modules.tunnels import normalize_tunnel_conflicts
+
+    normalize_tunnel_conflicts()
     method = config.vwn_conf_get("WARP_METHOD") or ""
     if not method:
+        return
+    if (_cfg.vwn_conf_get("WARP_STOPPED") or "") == "1":
         return
     tag = _tag_for_method(method)
     if method == "native":
         keys = _load_saved_keys()
         endpoint = config.vwn_conf_get("WARP_ENDPOINT") or ""
         if keys and endpoint:
-            _apply_native_outbound(keys["WARP_PRIVATE_KEY"], keys["WARP_IPV4"], endpoint)
+            _apply_native_outbound(keys["WARP_PRIVATE_KEY"], keys["WARP_IPV4"],
+                                   endpoint, notify=False)
     elif method == "amnezia":
-        _apply_amnezia_outbound()
+        _apply_amnezia_outbound(notify=False)
     elif method == "warp-svc":
-        _apply_warp_svc_outbound()
+        _apply_warp_svc_outbound(notify=False)
     mode = config.vwn_conf_get("WARP_TUNNEL_MODE") or ""
-    _add_routing_rule_if_missing(tag, mode)
+    _add_routing_rule_if_missing(tag, mode, notify=False)
+    from vwn.cores.refresh import after_xray_config_change
+    after_xray_config_change()
 
 
 def _load_saved_keys() -> dict[str, str]:
@@ -871,8 +936,9 @@ def _load_saved_keys() -> dict[str, str]:
 
 def status() -> dict:
     method = config.vwn_conf_get("WARP_METHOD") or ""
-    active = bool(method)
-    return {"method": method, "active": active,
+    stopped = (config.vwn_conf_get("WARP_STOPPED") or "") == "1"
+    active = bool(method) and not stopped
+    return {"method": method, "active": active, "stopped": stopped,
             "endpoint": config.vwn_conf_get("WARP_ENDPOINT") or "",
             "awg_mode": config.vwn_conf_get("AWG_MODE") or ""}
 
@@ -937,20 +1003,29 @@ def upgrade() -> None:
     method = config.vwn_conf_get("WARP_METHOD") or ""
     if not method:
         return
+    stopped = (config.vwn_conf_get("WARP_STOPPED") or "") == "1"
     if method == "native":
         old = WGCF_BIN + ".bak"
+        old_keys = None
+        if os.path.exists(WARP_KEYS_FILE):
+            with open(WARP_KEYS_FILE, "rb") as fh:
+                old_keys = fh.read()
         if os.path.exists(WGCF_BIN):
             shutil.move(WGCF_BIN, old)
         try:
             _install_wgcf()
-            for f in [WARP_KEYS_FILE]:
-                if os.path.exists(f):
-                    os.remove(f)
-            keys = _generate_keys()
+            keys = _generate_keys(force_new=True)
             endpoint = _pick_endpoint()
-            _apply_native_outbound(keys["WARP_PRIVATE_KEY"], keys["WARP_IPV4"], endpoint)
+            if not stopped:
+                _apply_native_outbound(keys["WARP_PRIVATE_KEY"],
+                                       keys["WARP_IPV4"], endpoint,
+                                       notify=False)
             config.vwn_conf_set("WARP_ENDPOINT", endpoint)
         except Exception:
+            if old_keys is not None:
+                write_atomic(WARP_KEYS_FILE, old_keys, mode=0o600)
+            elif os.path.exists(WARP_KEYS_FILE):
+                os.remove(WARP_KEYS_FILE)
             if os.path.exists(old):
                 shutil.move(old, WGCF_BIN)
             raise
@@ -959,9 +1034,13 @@ def upgrade() -> None:
     elif method == "amnezia":
         shell.run(["apt-get", "install", "-y", "--only-upgrade",
                    "amneziawg", "amneziawg-tools"], timeout=60, check=False)
-        shell.run(["systemctl", "restart", AWG_SERVICE], check=False)
+        if not stopped:
+            shell.run(["systemctl", "restart", AWG_SERVICE], check=False)
     elif method == "warp-svc":
         shell.run(["apt-get", "install", "-y", "--only-upgrade",
                    "cloudflare-warp"], timeout=120, check=False)
-        shell.run(["systemctl", "restart", "warp-svc"], check=False)
-    restart_active_services()
+        if not stopped:
+            shell.run(["systemctl", "restart", "warp-svc"], check=False)
+    if stopped:
+        return
+    _finish_change()

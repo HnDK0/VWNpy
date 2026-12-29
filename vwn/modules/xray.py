@@ -21,8 +21,10 @@ import re
 import secrets
 import shutil
 import subprocess
+import tempfile
 import urllib.parse
 import uuid
+from contextlib import contextmanager
 
 from vwn.core import config, render, shell, system
 from vwn.core.atomic import write_atomic
@@ -99,7 +101,7 @@ def _norm_path(path: str) -> str:
 def _conf_path(raw: str, default: str, what: str) -> str:
     """Публичный путь из старого vwn.conf: при мусоре — warning и default."""
     try:
-        p = _norm_path(raw)
+        p = validate_public_path(raw)
     except ValueError:
         p = "/"
     if p == "/" or not p:
@@ -107,6 +109,317 @@ def _conf_path(raw: str, default: str, what: str) -> str:
             _logger.warning("%s=%r некорректен — используется %r", what, raw, default)
         return default
     return p
+
+
+def validate_public_path(path: str, *, other_paths=(), reserved=()) -> str:
+    """Строгая проверка пользовательского публичного пути для nginx/клиентов."""
+    if not isinstance(path, str) or any(ch.isspace() for ch in path):
+        raise ValueError(f"Некорректный путь: {path!r}")
+    p = _norm_path(path)
+    if p == "/":
+        raise ValueError(f"Некорректный путь: {path!r}")
+    segs = p[1:].split("/")
+    if any(seg in ("", ".", "..") for seg in segs):
+        raise ValueError(f"Некорректный путь: {path!r}")
+    if "/sub".startswith(p) or p.startswith("/sub/"):
+        raise ValueError(f"Путь /sub зарезервирован для подписок: {path!r}")
+    for other in (*other_paths, *reserved):
+        try:
+            o = _norm_path(other)
+        except ValueError:
+            continue
+        if o != "/" and o == p:
+            raise ValueError(f"Путь {p!r} конфликтует с {o!r}")
+    return p
+
+
+def _other_public_paths(proto: str) -> list[str]:
+    """Занятые/зарезервированные публичные пути других активных протоколов."""
+    from vwn.modules.sub import get_disabled_protocols
+
+    disabled = get_disabled_protocols()
+    paths: list[str] = []
+    if proto != "grpc" and "grpc" not in disabled:
+        svc = config.vwn_conf_get("GRPC_SERVICE") or ""
+        if svc:
+            try:
+                paths.append("/" + validate_grpc_service(svc))
+            except ValueError:
+                pass
+    if proto != "xhttp" and "xhttp" not in disabled:
+        p = _conf_path(config.vwn_conf_get("XHTTP_PATH") or "",
+                       "/xhttp", "XHTTP_PATH")
+        if p and p != "/":
+            paths.append(p)
+        paths.append("/xhttp")
+    if proto != "ws" and "ws" not in disabled:
+        p = _conf_path(config.vwn_conf_get("WS_PATH") or "", "/ws", "WS_PATH")
+        if p and p != "/":
+            paths.append(p)
+        paths.append("/ws")
+    if (proto != "reality" and "reality" not in disabled
+            and (config.vwn_conf_get("REALITY_MODE") or "tcp") == "xhttp"):
+        rp_raw = config.vwn_conf_get("REALITY_XHTTP_PATH") or ""
+        if rp_raw:
+            try:
+                rp = _norm_path(rp_raw)
+            except ValueError:
+                rp = ""
+            if rp and rp != "/":
+                paths.append(rp)
+    return paths
+
+
+def _resolve_reality_xhttp_path(xhttp_path: "str | None") -> str:
+    """Путь Reality-XHTTP: новый ввод — строго, legacy — fallback/замена."""
+    others = _other_public_paths("reality")
+    if xhttp_path:
+        return validate_public_path(xhttp_path, other_paths=others)
+    raw_p = config.vwn_conf_get("REALITY_XHTTP_PATH") or ""
+    try:
+        p = _norm_path(raw_p)
+    except ValueError:
+        _logger.warning("REALITY_XHTTP_PATH=%r некорректен — сгенерирован новый",
+                        raw_p)
+        p = "/"
+    normalized = []
+    for other in others:
+        try:
+            normalized.append(_norm_path(other))
+        except ValueError:
+            continue
+    xhttp_cur = config.vwn_conf_get("XHTTP_PATH")
+    if xhttp_cur:
+        try:
+            normalized.append(_norm_path(xhttp_cur))
+        except ValueError:
+            pass
+    invalid = not p or p == "/" or p == "/r" or p in normalized
+    if not invalid:
+        try:
+            validate_public_path(p, other_paths=others)
+        except ValueError:
+            invalid = True
+    if invalid:
+        if raw_p and p != "/":
+            _logger.warning("REALITY_XHTTP_PATH=%r некорректен — сгенерирован новый",
+                            raw_p)
+        p = validate_public_path(system.generate_random_path(),
+                                 other_paths=normalized)
+    return p
+
+
+def resolve_grpc_service_conf(raw: "str | None") -> str:
+    """serviceName gRPC из conf: legacy-мусор → grpc с записью в conf."""
+    try:
+        return validate_grpc_service(raw or "")
+    except ValueError:
+        _logger.warning("GRPC_SERVICE=%r некорректен — используется grpc", raw)
+        if (config.vwn_conf_get("GRPC_SERVICE") or "") == (raw or ""):
+            config.vwn_conf_set("GRPC_SERVICE", "grpc")
+        return "grpc"
+
+
+def resolve_domain_conf(raw: "str | None") -> str:
+    """DOMAIN из vwn.conf: legacy-мусор → example.com с записью в conf."""
+    if not raw:
+        return ""
+    try:
+        return validate_domain(raw)
+    except ValueError:
+        _logger.warning("DOMAIN=%r некорректен — используется example.com", raw)
+        config.vwn_conf_set("DOMAIN", "example.com")
+        return "example.com"
+
+
+_MIHOMO_PROTO_TITLES = {
+    "reality": "Reality",
+    "grpc": "gRPC",
+    "xhttp": "XHTTP",
+    "ws": "WS",
+}
+
+
+def _apply_privacy_configs() -> None:
+    from vwn.modules import privacy
+    privacy._apply_privacy_to_configs()
+
+
+def _mihomo_active() -> bool:
+    return config.core_name() == "mihomo"
+
+
+def _mihomo_config_path(proto: str) -> str:
+    from vwn.cores import mihomo
+
+    return os.path.join(config.MIHOMO_DIR, proto, mihomo._CONFIG_NAMES[proto])
+
+
+_MIHOMO_PROTO_CONF_KEY = {
+    "reality": "DOMAIN",
+    "grpc": "GRPC_SERVICE",
+    "xhttp": "XHTTP_PATH",
+    "ws": "WS_PATH",
+}
+
+
+def _mihomo_protocol_installed(proto: str) -> bool:
+    key = _MIHOMO_PROTO_CONF_KEY.get(proto)
+    if key and config.vwn_conf_get(key):
+        return True
+    return os.path.isfile(_mihomo_config_path(proto))
+
+
+def _require_mihomo_protocol(proto: str) -> None:
+    if not _mihomo_protocol_installed(proto):
+        raise RuntimeError(f"{_MIHOMO_PROTO_TITLES[proto]} не установлен")
+
+
+_UNREADABLE = object()
+
+
+def _snapshot_file(path: str):
+    try:
+        with open(path, "rb") as fh:
+            content = fh.read()
+    except OSError:
+        if os.path.lexists(path):
+            return (_UNREADABLE, None)
+        return None
+    try:
+        mode = os.stat(path).st_mode & 0o7777
+    except OSError:
+        mode = 0o644
+    return content, mode
+
+
+def _restore_file(path: str, snap) -> None:
+    try:
+        if snap is None:
+            if os.path.exists(path):
+                os.unlink(path)
+            return
+        content, mode = snap
+        if content is _UNREADABLE:
+            return
+        write_atomic(path, content, mode=mode)
+    except OSError as exc:
+        _logger.warning("не удалось восстановить %s: %s", path, exc)
+
+
+def _mihomo_snapshot_paths() -> list[str]:
+    from vwn.core import tunnel_state
+
+    files = [_mihomo_config_path(k) for k in ("reality", "grpc", "xhttp", "ws")]
+    files.extend([config.NGINX_LOOPBACK_CONF, config.NGINX_MAIN_CONF,
+                  os.path.join(config.NGINX_CONF_DIR, "sub_map.conf")])
+    try:
+        files.append(tunnel_state.runtime_file())
+    except Exception:
+        pass
+    return files
+
+
+@contextmanager
+def _mihomo_transaction(keys):
+    """Снимок vwn.conf-ключей, YAML и nginx; откат при любой ошибке."""
+    from vwn.cores import registry
+
+    snap_keys = set(keys) | {"TUNNELS_STATE", "GRPC_SERVICE", "DOMAIN"}
+    from vwn.modules import sub as sub_mod
+
+    conf_snap = {key: config.vwn_conf_get(key) for key in snap_keys}
+    file_snap = {path: _snapshot_file(path)
+                 for path in _mihomo_snapshot_paths()}
+    sub_dir = sub_mod.SUB_DIR
+    sub_before: set[str] = set()
+    if os.path.isdir(sub_dir):
+        for name in os.listdir(sub_dir):
+            path = os.path.join(sub_dir, name)
+            if os.path.isfile(path):
+                sub_before.add(path)
+                file_snap.setdefault(path, _snapshot_file(path))
+    state = {"nginx_reloaded": False, "services_restarted": False}
+    try:
+        yield state
+    except BaseException:
+        for key, value in conf_snap.items():
+            if value is None:
+                config.vwn_conf_del(key)
+            else:
+                config.vwn_conf_set(key, value)
+        for path, snap in file_snap.items():
+            _restore_file(path, snap)
+        if os.path.isdir(sub_dir):
+            for name in os.listdir(sub_dir):
+                path = os.path.join(sub_dir, name)
+                if os.path.isfile(path) and path not in sub_before:
+                    try:
+                        os.remove(path)
+                    except OSError as exc:
+                        _logger.warning("не удалось удалить %s: %s", path, exc)
+        if state["nginx_reloaded"]:
+            shell.run(["systemctl", "reload", "nginx"], check=False)
+        if state["services_restarted"]:
+            try:
+                registry.get_core("mihomo").restart_services()
+            except Exception as exc:
+                _logger.warning(
+                    "не удалось перезапустить mihomo после отката: %s", exc)
+        raise
+
+
+def _nginx_test() -> None:
+    try:
+        shell.run(["nginx", "-t"], check=True, capture=True, timeout=15)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired,
+            OSError) as exc:
+        detail = ""
+        if isinstance(exc, subprocess.CalledProcessError):
+            detail = ((exc.stderr or exc.stdout or "") or "").strip()[-500:]
+        raise RuntimeError(
+            f"nginx config invalid: {detail or exc}") from exc
+
+
+def _mihomo_commit(state, *, restart: bool = True,
+                   rebuild_subs: bool = False) -> None:
+    _nginx_test()
+    if rebuild_subs:
+        from vwn.modules.sub import rebuild_all_sub_files
+        rebuild_all_sub_files()
+    shell.run(["systemctl", "reload", "nginx"], check=False)
+    state["nginx_reloaded"] = True
+    if restart:
+        from vwn.cores import registry
+        state["services_restarted"] = True
+        registry.get_core("mihomo").restart_services()
+
+
+def _yaml_unquote(raw: str) -> str:
+    raw = raw.strip()
+    if raw.startswith('"'):
+        try:
+            return str(json.loads(raw))
+        except ValueError:
+            return raw.strip('"')
+    if raw.startswith("'") and raw.endswith("'"):
+        return raw[1:-1]
+    return raw
+
+
+def _yaml_scalar(text: str, key: str) -> "str | None":
+    m = re.search(rf"^\s*{re.escape(key)}:\s*(.+?)\s*$", text, re.M)
+    return _yaml_unquote(m.group(1)) if m else None
+
+
+def _yaml_list_first(text: str, key: str) -> "str | None":
+    m = re.search(rf"^\s*{re.escape(key)}:\s*\n\s*-\s*(.+?)\s*$", text, re.M)
+    return _yaml_unquote(m.group(1)) if m else None
+
+
+def _yaml_xhttp_path(text: str) -> "str | None":
+    m = re.search(r"^\s*xhttp-config:\s*\n\s+path:\s*(.+?)\s*$", text, re.M)
+    return _yaml_unquote(m.group(1)) if m else None
 
 
 def all_config_paths() -> list[str]:
@@ -387,6 +700,33 @@ def write_ws_config(path: str, *a, **kw) -> None:
 
 # ── Reality management helpers ──────────────────────────────────────
 
+def _xray_test_config(path: str):
+    """Запустить `xray -test`; для .disabled — через временную .json-копию.
+
+    Xray выбирает формат конфига по расширению файла, поэтому
+    xray-reality.json.disabled/xhttp.json.disabled он не принимает напрямую.
+    """
+    if not os.path.isfile(config.XRAY_BIN):
+        return None
+    test_path = path
+    tmp = None
+    try:
+        if path.endswith(".disabled"):
+            d = os.path.dirname(path) or "."
+            fd, tmp = tempfile.mkstemp(prefix=".vwn-test-", suffix=".json", dir=d)
+            with os.fdopen(fd, "wb") as out, open(path, "rb") as src:
+                out.write(src.read())
+            test_path = tmp
+        return shell.run([config.XRAY_BIN, "-test", "-config", test_path],
+                         capture=True, check=False, timeout=15)
+    finally:
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
 def _read_json(path: str) -> dict | None:
     if not os.path.isfile(path):
         return None
@@ -397,7 +737,58 @@ def _read_json(path: str) -> dict | None:
         return None
 
 
+def _read_mihomo_reality_info() -> dict | None:
+    from vwn.cores import keystore
+
+    p = _mihomo_config_path("reality")
+    try:
+        with open(p, encoding="utf-8") as fh:
+            text = fh.read()
+        yaml_present = True
+    except OSError:
+        text = ""
+        yaml_present = False
+    if not yaml_present and not config.vwn_conf_get("DOMAIN"):
+        return None
+    raw_port = config.vwn_conf_get("REALITY_PORT")
+    port = None
+    if raw_port:
+        try:
+            port = int(raw_port)
+        except ValueError:
+            port = None
+    if port is None:
+        yaml_port = _yaml_scalar(text, "port")
+        try:
+            port = int(yaml_port) if yaml_port else None
+        except ValueError:
+            port = None
+    if port is None:
+        port = config.REALITY_PUBLIC_PORT
+    mode = config.vwn_conf_get("REALITY_MODE") or (
+        "xhttp" if _yaml_xhttp_path(text) else "tcp")
+    info = {
+        "port": port,
+        "sni": (config.vwn_conf_get("DOMAIN")
+                or _yaml_list_first(text, "server-names") or ""),
+        "uuid": config.vwn_conf_get("UUID") or _yaml_scalar(text, "uuid") or "",
+        "short_id": (config.vwn_conf_get("SHORT_ID")
+                     or _yaml_list_first(text, "short-id") or ""),
+        "private_key": (_yaml_scalar(text, "private-key")
+                        or keystore.get("REALITY_PRIVKEY") or ""),
+        "pub_key": config.vwn_conf_get("REALITY_PUBKEY") or "",
+        "mode": mode,
+    }
+    if mode == "xhttp":
+        info["xhttp_path"] = (config.vwn_conf_get("REALITY_XHTTP_PATH")
+                              or _yaml_xhttp_path(text) or "")
+        info["xhttp_mode"] = config.vwn_conf_get("REALITY_XHTTP_MODE") or "auto"
+    return info
+
+
 def read_reality_info(path: str | None = None) -> dict | None:
+    if _mihomo_active():
+        return _read_mihomo_reality_info()
     p = path or os.path.join(config.XRAY_DIR, "xray-reality.json")
     cfg = _read_json(p)
     if cfg is None:
@@ -424,6 +815,44 @@ def read_reality_info(path: str | None = None) -> dict | None:
     return info
 
 
+def _mihomo_update_reality_port(port: int) -> None:
+    from vwn.cores import registry
+
+    _require_mihomo_protocol("reality")
+    raw_old = config.vwn_conf_get("REALITY_PORT")
+    try:
+        old_port = validate_port(
+            raw_old or config.REALITY_PUBLIC_PORT, 1, 65535)
+    except ValueError:
+        old_port = config.REALITY_PUBLIC_PORT
+    if port == old_port:
+        return
+    if shell.port_listening(port, timeout=0.25):
+        raise RuntimeError(f"Port {port} already in use")
+    backend = registry.get_core("mihomo")
+    reality_active = shell.service_active("mihomo-reality")
+    with _mihomo_transaction(["REALITY_PORT"]) as state:
+        try:
+            config.vwn_conf_set("REALITY_PORT", str(port))
+            shell.run(["ufw", "allow", f"{port}/tcp"], check=False)
+            backend.refresh(restart=False)
+            _nginx_test()
+            if reality_active:
+                backend.restart_services()
+                state["services_restarted"] = True
+                if not shell.service_active("mihomo-reality"):
+                    raise RuntimeError(
+                        f"mihomo-reality не запустился на порту {port}")
+            from vwn.modules.sub import rebuild_all_sub_files
+            rebuild_all_sub_files()
+            shell.run(["systemctl", "reload", "nginx"], check=False)
+            state["nginx_reloaded"] = True
+        except BaseException:
+            shell.run(["ufw", "delete", "allow", f"{port}/tcp"], check=False)
+            raise
+        shell.run(["ufw", "delete", "allow", f"{old_port}/tcp"], check=False)
+
+
 def update_reality_port(port: int) -> None:
     """Сменить порт Reality с проверкой занятости и откатом при провале."""
     port = validate_port(port, 1, 65535)
@@ -431,6 +860,9 @@ def update_reality_port(port: int) -> None:
                 config.XRAY_XHTTP_PORT, config.XRAY_WS_PORT}
     if port in reserved:
         raise ValueError(f"Port {port} занят внутренним сервисом")
+    if _mihomo_active():
+        _mihomo_update_reality_port(port)
+        return
     path = os.path.join(config.XRAY_DIR, "xray-reality.json")
     cfg = _read_json(path)
     if cfg is None:
@@ -444,12 +876,14 @@ def update_reality_port(port: int) -> None:
     old_conf_port = config.vwn_conf_get("REALITY_PORT")
     cfg["inbounds"][0]["port"] = port
     _write_json(path, cfg)
+    _apply_privacy_configs()
     config.vwn_conf_set("REALITY_PORT", str(port))
     shell.run(["ufw", "allow", f"{port}/tcp"], check=False)
 
     def _rollback() -> None:
         cfg["inbounds"][0]["port"] = old_port
         _write_json(path, cfg)
+        _apply_privacy_configs()
         if old_conf_port is None:
             config.vwn_conf_del("REALITY_PORT")
         else:
@@ -521,10 +955,42 @@ def _ensure_reality_fields(ib: dict) -> None:
     ib.setdefault("settings", {})["decryption"] = "none"
 
 
+def _mihomo_set_reality_mode(mode: str, xhttp_path: str | None,
+                             xhttp_mode: str | None,
+                             restart: bool) -> None:
+    from vwn.cores import registry
+
+    if mode not in ("tcp", "xhttp"):
+        raise ValueError("Режим Reality: tcp или xhttp")
+    _require_mihomo_protocol("reality")
+    updates: dict[str, str] = {}
+    if mode == "xhttp":
+        p = _resolve_reality_xhttp_path(xhttp_path)
+        xm = xhttp_mode or config.vwn_conf_get("REALITY_XHTTP_MODE") or "auto"
+        updates = {
+            "REALITY_MODE": "xhttp",
+            "REALITY_XHTTP_PATH": p,
+            "REALITY_XHTTP_MODE": xm,
+        }
+    else:
+        updates = {"REALITY_MODE": "tcp"}
+    backend = registry.get_core("mihomo")
+    with _mihomo_transaction(list(updates)) as state:
+        for key, value in updates.items():
+            config.vwn_conf_set(key, value)
+        backend.refresh(restart=False)
+        if restart:
+            _mihomo_commit(state, restart=True, rebuild_subs=False)
+
+
 def set_reality_mode(mode: str, xhttp_path: str | None = None,
                      xhttp_mode: str | None = None,
-                     restart: bool = True) -> None:
-    path = os.path.join(config.XRAY_DIR, "xray-reality.json")
+                     restart: bool = True,
+                     path: str | None = None) -> None:
+    if _mihomo_active():
+        _mihomo_set_reality_mode(mode, xhttp_path, xhttp_mode, restart)
+        return
+    path = path or os.path.join(config.XRAY_DIR, "xray-reality.json")
     cfg = _read_json(path)
     if cfg is None:
         raise RuntimeError("Reality не установлен")
@@ -534,17 +1000,7 @@ def set_reality_mode(mode: str, xhttp_path: str | None = None,
     ss = ib["streamSettings"]
     p = xm = ""
     if mode == "xhttp":
-        raw_p = xhttp_path or config.vwn_conf_get("REALITY_XHTTP_PATH") or ""
-        try:
-            p = _norm_path(raw_p)
-        except ValueError:
-            if xhttp_path:
-                raise
-            _logger.warning("REALITY_XHTTP_PATH=%r некорректен — сгенерирован новый",
-                            raw_p)
-            p = "/"
-        if not p or p == "/" or p == "/r":
-            p = _norm_path(system.generate_random_path())
+        p = _resolve_reality_xhttp_path(xhttp_path)
         xm = xhttp_mode or config.vwn_conf_get("REALITY_XHTTP_MODE") or "auto"
         ss["network"] = "xhttp"
         ss["xhttpSettings"] = _xhttp_server_settings(p)
@@ -559,11 +1015,12 @@ def set_reality_mode(mode: str, xhttp_path: str | None = None,
             c["flow"] = "xtls-rprx-vision"
 
     _write_json(path, cfg)
+    _apply_privacy_configs()
     if os.path.isfile(config.XRAY_BIN):
-        r = shell.run([config.XRAY_BIN, "-test", "-config", path],
-                      capture=True, check=False, timeout=15)
+        r = _xray_test_config(path)
         if r is not None and r.returncode != 0:
             _write_json(path, old)
+            _apply_privacy_configs()
             raise RuntimeError(
                 "Xray config invalid: xray-reality.json\n%s"
                 % ((r.stdout or r.stderr or "").strip()[-500:])
@@ -573,7 +1030,7 @@ def set_reality_mode(mode: str, xhttp_path: str | None = None,
     if mode == "xhttp":
         config.vwn_conf_set("REALITY_XHTTP_PATH", p)
         config.vwn_conf_set("REALITY_XHTTP_MODE", xm)
-    if restart:
+    if restart and not path.endswith(".disabled"):
         shell.run(["systemctl", "restart", "xray-reality"], check=False)
 
 
@@ -633,9 +1090,13 @@ def migrate_ws_to_grpc() -> bool:
     from vwn.modules.sub import get_disabled_protocols
     disabled = get_disabled_protocols()
     if "ws" in disabled:
-        disabled.discard("ws")
+        # ws уже был отключён: оставляем флаг ws (иначе следующий rebuild
+        # включит новый WS) и переносим отключение на gRPC.
         disabled.add("grpc")
-        config.vwn_conf_set("DISABLED_PROTOCOLS", ",".join(sorted(disabled)))
+    else:
+        # LEGACY_WS_SERVICE удалён: ws больше не активен, исключаем из active_services.
+        disabled.add("ws")
+    config.vwn_conf_set("DISABLED_PROTOCOLS", ",".join(sorted(disabled)))
 
     for name in ("config.json", "config.json.disabled", "ws.json", "ws.json.disabled"):
         p = os.path.join(config.XRAY_DIR, name)
@@ -648,7 +1109,7 @@ def migrate_ws_to_grpc() -> bool:
     shutil.rmtree(os.path.join(config.SYSTEMD_DIR, LEGACY_WS_SERVICE + ".service.d"),
                   ignore_errors=True)
 
-    write_xray_units(include_ws=False)
+    write_xray_units(include_ws=False, disabled=disabled)
     shell.run(["systemctl", "daemon-reload"], check=False)
     if "grpc" not in disabled:
         shell.run(["systemctl", "enable", "xray-grpc"], check=False)
@@ -671,6 +1132,16 @@ def _restart_nginx_checked() -> None:
     except subprocess.CalledProcessError as exc:
         detail = ((exc.stderr or exc.stdout or "") or "").strip()[-500:]
         raise RuntimeError(f"nginx config invalid: {detail}") from exc
+    except subprocess.TimeoutExpired as exc:
+        detail = exc.stderr or exc.stdout or ""
+        if isinstance(detail, bytes):
+            detail = detail.decode(errors="replace")
+        detail = str(detail).strip()[-500:]
+        suffix = f" {detail}" if detail else ""
+        raise RuntimeError(
+            f"nginx config invalid: timeout{suffix}") from exc
+    except OSError as exc:
+        raise RuntimeError(f"nginx config invalid: {exc}") from exc
     shell.run(["systemctl", "enable", "nginx"], check=False)
     shell.run(["systemctl", "restart", "nginx"], check=False)
 
@@ -687,11 +1158,11 @@ def _restore_nginx_conf(old: "str | None") -> None:
     if old is None:
         return
     try:
-        with open(config.NGINX_LOOPBACK_CONF, "w", encoding="utf-8") as fh:
-            fh.write(old)
+        write_atomic(config.NGINX_LOOPBACK_CONF, old, mode=0o644)
         shell.run(["systemctl", "restart", "nginx"], check=False)
-    except OSError:
-        pass
+    except OSError as exc:
+        _logger.warning("не удалось восстановить %s: %s",
+                        config.NGINX_LOOPBACK_CONF, exc)
 
 
 def disable_reality() -> None:
@@ -719,20 +1190,32 @@ def disable_reality() -> None:
         _restore_nginx_conf(old_conf)
         shell.run(["systemctl", "enable", "xray-reality"], check=False)
         shell.run(["systemctl", "start", "xray-reality"], check=False)
+        _apply_privacy_configs()
         raise
+    _apply_privacy_configs()
     from vwn.modules.sub import rebuild_all_sub_files
     rebuild_all_sub_files()
 
 
-def _sync_disabled_reality(disabled_path: str) -> None:
-    """Обновить отложенный конфиг Reality (clients/routing/log/decryption).
+_PROTO_BY_FILE = {
+    "xray-reality.json": "reality",
+    "grpc.json": "grpc",
+    "xhttp.json": "xhttp",
+    "ws.json": "ws",
+}
 
-    Пока Reality выключен, apply_users и reapply_* обновляют только активные
-    JSON; без синхронизации enable_reality вернул бы устаревшие UUID/правила.
+
+def _sync_disabled_config(name: str) -> None:
+    """Обновить `.disabled`-копию конфига: clients/outbounds/routing/log/dns/decryption.
+
+    Собственный inbound сохраняется; из активного источника (или другого
+    .disabled, если активных нет) копируются только общие поля.
     """
+    disabled_path = os.path.join(config.XRAY_DIR, name + ".disabled")
     cfg = _read_json(disabled_path)
     if not isinstance(cfg, dict):
         return
+    proto = _PROTO_BY_FILE.get(name)
     try:
         from vwn.modules import users as _users
         users_list = _users.list_users()
@@ -740,46 +1223,67 @@ def _sync_disabled_reality(disabled_path: str) -> None:
     except OSError:
         users_list, users_file_exists = [], False
     if users_list or users_file_exists:
-        reality_mode = config.vwn_conf_get("REALITY_MODE") or "tcp"
-        if reality_mode == "xhttp":
-            clients = [{"id": u["uuid"], "email": u["label"]} for u in users_list]
+        if proto == "reality":
+            reality_mode = config.vwn_conf_get("REALITY_MODE") or "tcp"
+            if reality_mode == "xhttp":
+                clients = [{"id": u["uuid"], "email": u["label"]}
+                           for u in users_list]
+            else:
+                clients = [{"id": u["uuid"], "flow": "xtls-rprx-vision",
+                            "email": u["label"]} for u in users_list]
         else:
-            clients = [{"id": u["uuid"], "flow": "xtls-rprx-vision",
-                        "email": u["label"]} for u in users_list]
+            clients = [{"id": u["uuid"], "email": u["label"]}
+                       for u in users_list]
         ib = cfg.setdefault("inbounds", [{}])[0]
         ib.setdefault("settings", {})["clients"] = clients
     src = None
-    for name in config.XRAY_CONFIG_FILES:
-        if name == "xray-reality.json":
-            continue
-        for cand in (name, name + ".disabled"):
-            src = _read_json(os.path.join(config.XRAY_DIR, cand))
-            if isinstance(src, dict):
+    src_name = None
+    cand_names = list(config.XRAY_CONFIG_FILES)
+    if proto != "reality":
+        cand_names = [n for n in cand_names
+                      if n != "xray-reality.json"] + ["xray-reality.json"]
+    for suffix in ("", ".disabled"):
+        for cand_name in cand_names:
+            if suffix and cand_name == name:
+                continue
+            cand = _read_json(os.path.join(config.XRAY_DIR,
+                                           cand_name + suffix))
+            if isinstance(cand, dict):
+                src = cand
+                src_name = cand_name
                 break
-            src = None
         if src is not None:
             break
     if src is not None:
-        for key in ("outbounds", "routing", "log", "dns"):
+        for key in ("outbounds", "routing", "dns"):
             if key in src:
                 cfg[key] = src[key]
+        if "log" in src and isinstance(src.get("log"), dict):
+            log_cfg = dict(src["log"])
+            old_log = cfg.get("log")
+            if isinstance(old_log, dict) and old_log.get("error"):
+                log_cfg["error"] = old_log["error"]
+            cfg["log"] = log_cfg
         src_in = (src.get("inbounds") or [{}])[0]
         dec = (src_in.get("settings") or {}).get("decryption")
-        if dec is not None:
+        if dec is not None and ((proto == "reality")
+                                == (src_name == "xray-reality.json")):
             cfg.setdefault("inbounds", [{}])[0].setdefault(
                 "settings", {})["decryption"] = dec
-    domain = config.vwn_conf_get("DOMAIN")
-    if domain:
-        try:
-            domain = validate_domain(domain)
-        except ValueError:
-            domain = ""
-    if domain:
-        rs = (cfg.setdefault("inbounds", [{}])[0]
-              .setdefault("streamSettings", {})
-              .setdefault("realitySettings", {}))
-        rs["serverNames"] = [domain]
+    if proto == "reality":
+        domain = resolve_domain_conf(config.vwn_conf_get("DOMAIN"))
+        if domain:
+            rs = (cfg.setdefault("inbounds", [{}])[0]
+                  .setdefault("streamSettings", {})
+                  .setdefault("realitySettings", {}))
+            rs["serverNames"] = [domain]
     _write_json(disabled_path, cfg)
+
+
+def _sync_disabled_reality(disabled_path: str) -> None:
+    """Совместимость: синхронизировать именно .disabled-конфиг Reality."""
+    _sync_disabled_config(
+        os.path.basename(disabled_path).removesuffix(".disabled"))
 
 
 def enable_reality() -> None:
@@ -789,33 +1293,90 @@ def enable_reality() -> None:
         backend.enable_protocol("reality")
         return
     old_conf = _read_nginx_conf()
-    p = os.path.join(config.XRAY_DIR, "xray-reality.json.disabled")
-    if os.path.isfile(p):
+    active = os.path.join(config.XRAY_DIR, "xray-reality.json")
+    p = active + ".disabled"
+    renamed = False
+    stale_disabled = False
+    if not os.path.isfile(active) and os.path.isfile(p):
         _sync_disabled_reality(p)
+        renamed = True
+    elif os.path.isfile(active) and os.path.isfile(p):
+        stale_disabled = True
+    svc = "xray-reality"
+    unit_path = os.path.join(config.SYSTEMD_DIR, svc + ".service")
+    unit_created = not os.path.isfile(unit_path)
+    if unit_created:
+        write_xray_units(include_ws=True, only=[svc], disabled=set())
+    dropin_dir = os.path.join(config.SYSTEMD_DIR, svc + ".service.d")
+    dropin_file = os.path.join(dropin_dir, "no-journal.conf")
+    dropin_existed = os.path.isfile(dropin_file)
+    privacy_written = False
+    try:
+        from vwn.modules import privacy
+        if privacy.flag_enabled():
+            privacy._systemd_output(svc, "disable")
+            privacy_written = not dropin_existed
+    except Exception as exc:
+        _logger.warning("не удалось восстановить privacy drop-in %s: %s",
+                        svc, exc)
+    dropin_created = (not dropin_existed) and os.path.isfile(dropin_file)
+    if unit_created or privacy_written or dropin_created:
+        shell.run(["systemctl", "daemon-reload"], check=False)
     try:
         _del_disabled("reality")
         _re_render_nginx()
         _restart_nginx_checked()
-        if os.path.isfile(p):
-            os.rename(p, p.removesuffix(".disabled"))
+        if renamed and os.path.isfile(p):
+            os.rename(p, active)
     except Exception:
-        if os.path.isfile(p.removesuffix(".disabled")) and not os.path.isfile(p):
+        if renamed and os.path.isfile(active) and not os.path.isfile(p):
             try:
-                os.rename(p.removesuffix(".disabled"), p)
+                os.rename(active, p)
             except OSError:
                 pass
+        if unit_created:
+            try:
+                os.remove(unit_path)
+            except OSError:
+                pass
+            shutil.rmtree(dropin_dir, ignore_errors=True)
+            shell.run(["systemctl", "daemon-reload"], check=False)
+        elif dropin_created:
+            try:
+                os.remove(dropin_file)
+                os.rmdir(dropin_dir)
+            except OSError:
+                pass
+            shell.run(["systemctl", "daemon-reload"], check=False)
         _add_disabled("reality")
         _restore_nginx_conf(old_conf)
         raise
+    if stale_disabled:
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    _apply_privacy_configs()
     shell.run(["systemctl", "enable", "xray-reality"], check=False)
     shell.run(["systemctl", "start", "xray-reality"], check=False)
     from vwn.modules.sub import rebuild_all_sub_files
     rebuild_all_sub_files()
 
 
+def _mihomo_set_client_mode(proto: str, key: str, value: str) -> None:
+    _require_mihomo_protocol(proto)
+    with _mihomo_transaction([key]):
+        config.vwn_conf_set(key, value)
+        from vwn.modules.sub import rebuild_all_sub_files
+        rebuild_all_sub_files()
+
+
 def set_xhttp_mode(mode: str) -> None:
     """Режим XHTTP для КЛИЕНТСКИХ ссылок (direct). Серверный inbound всегда auto,
     поэтому JSON и сервис не трогаем."""
+    if _mihomo_active():
+        _mihomo_set_client_mode("xhttp", "XHTTP_MODE", mode)
+        return
     if _read_json(os.path.join(config.XRAY_DIR, "xhttp.json")) is None:
         raise RuntimeError("XHTTP не установлен")
     config.vwn_conf_set("XHTTP_MODE", mode)
@@ -825,6 +1386,9 @@ def set_xhttp_mode(mode: str) -> None:
 
 def set_xhttp_cdn_mode(mode: str) -> None:
     """Режим XHTTP для КЛИЕНТСКИХ ссылок через CDN."""
+    if _mihomo_active():
+        _mihomo_set_client_mode("xhttp", "XHTTP_CDN_MODE", mode)
+        return
     if _read_json(os.path.join(config.XRAY_DIR, "xhttp.json")) is None:
         raise RuntimeError("XHTTP не установлен")
     config.vwn_conf_set("XHTTP_CDN_MODE", mode)
@@ -873,7 +1437,7 @@ def write_nginx_loopback_config(template: str, output: str, **kw) -> None:
     os.makedirs(os.path.dirname(output), exist_ok=True)
     # 127.0.0.53 в resolver nginx — только если там реально слушает резолвер
     kw.setdefault("RESOLVER", "127.0.0.53 1.1.1.1" if system.local_resolver_active() else "1.1.1.1 9.9.9.9")
-    render.render_config(template, output, kw)
+    render.render_config(template, output, kw, mode=0o644)
 
 
 # Unit-шаблон (по образцу оригинала, reality.sh:279-297): отдельный процесс
@@ -903,7 +1467,8 @@ def write_xray_units(units_dir: "str | None" = None,
                       xray_bin: "str | None" = None,
                       config_dir: "str | None" = None,
                       include_ws: "bool | None" = None,
-                      only: "list[str] | None" = None) -> "list[str]":
+                      only: "list[str] | None" = None,
+                      disabled: "set[str] | None" = None) -> "list[str]":
     """Создать unit-файлы reality/grpc/xhttp и, при необходимости, ws."""
     units_dir = units_dir or config.SYSTEMD_DIR
     xray_bin = xray_bin or config.XRAY_BIN
@@ -913,6 +1478,14 @@ def write_xray_units(units_dir: "str | None" = None,
     names = ["xray-reality", "xray-grpc", "xray-xhttp"]
     if include_ws:
         names.append("xray-ws")
+    proto_by_svc = {
+        "xray-reality": "reality",
+        "xray-grpc": "grpc",
+        "xray-xhttp": "xhttp",
+        "xray-ws": "ws",
+    }
+    if disabled is not None:
+        names = [n for n in names if proto_by_svc[n] not in disabled]
     if only is not None:
         names = [n for n in names if n in only]
     descs = {
@@ -934,16 +1507,39 @@ def write_xray_units(units_dir: "str | None" = None,
         content = _UNIT_TPL.format(desc=descs[svc], xray_bin=xray_bin,
                                    config_path=cfg)
         path = os.path.join(units_dir, svc + ".service")
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(content)
+        write_atomic(path, content, mode=0o644)
         written.append(path)
-    if not include_ws:
-        unit = os.path.join(units_dir, "xray-ws.service")
-        if os.path.isfile(unit):
-            os.remove(unit)
-        shutil.rmtree(os.path.join(units_dir, "xray-ws.service.d"),
-                      ignore_errors=True)
+    if only is None:
+        remove_names = [n for n in
+                        ("xray-reality", "xray-grpc", "xray-xhttp", "xray-ws")
+                        if n not in names
+                        and (n != "xray-ws" or not include_ws
+                             or disabled is not None)]
+        for svc in remove_names:
+            unit = os.path.join(units_dir, svc + ".service")
+            if os.path.isfile(unit):
+                os.remove(unit)
+            shutil.rmtree(os.path.join(units_dir, svc + ".service.d"),
+                          ignore_errors=True)
     return written
+
+
+def _sync_disabled_configs(disabled: set[str]) -> None:
+    for name, proto in _PROTO_BY_FILE.items():
+        if proto in disabled:
+            _sync_disabled_config(name)
+
+
+def _write_target(name: str, disabled: set[str]) -> str:
+    """Путь записи конфига: .disabled для отключённого протокола, иначе активный."""
+    active = os.path.join(config.XRAY_DIR, name)
+    if _PROTO_BY_FILE[name] in disabled:
+        if os.path.isfile(active):
+            os.remove(active)
+        return active + ".disabled"
+    if os.path.isfile(active + ".disabled"):
+        os.remove(active + ".disabled")
+    return active
 
 
 def provision_configs(domain: str, stub: str, reality_dest: str = "",
@@ -967,8 +1563,11 @@ def provision_configs(domain: str, stub: str, reality_dest: str = "",
     os.makedirs(config.XRAY_DIR, exist_ok=True)
     uuid_ = generate_uuid()
     grpc_service = system.generate_grpc_service()
-    xhttp_path = _norm_path(system.generate_random_path())
-    ws_path = _norm_path(system.generate_random_path())
+    xhttp_path = validate_public_path(system.generate_random_path())
+    ws_path = validate_public_path(system.generate_random_path())
+    reality_xhttp_path = validate_public_path(
+        system.generate_random_path(),
+        other_paths=[xhttp_path, ws_path, "/" + grpc_service])
     short_id = generate_short_id()
 
     if private_key:
@@ -999,21 +1598,26 @@ def provision_configs(domain: str, stub: str, reality_dest: str = "",
         else:
             reality_mode = "xhttp"
 
-    write_reality_config(os.path.join(config.XRAY_DIR, "xray-reality.json"),
+    from vwn.modules.sub import get_disabled_protocols
+    disabled = get_disabled_protocols()
+    reality_path = _write_target("xray-reality.json", disabled)
+    grpc_path = _write_target("grpc.json", disabled)
+    xhttp_path_cfg = _write_target("xhttp.json", disabled)
+    ws_path_cfg = _write_target("ws.json", disabled)
+
+    write_reality_config(reality_path,
                           uuid_, sname, priv, short_id,
                           port=reality_port, decryption=reality_decryption)
-    write_grpc_config(os.path.join(config.XRAY_DIR, "grpc.json"),
+    write_grpc_config(grpc_path,
                        uuid_, config.XRAY_GRPC_PORT, grpc_service,
                        decryption=decryption)
-    write_xhttp_config(os.path.join(config.XRAY_DIR, "xhttp.json"),
+    write_xhttp_config(xhttp_path_cfg,
                         uuid_, config.XRAY_XHTTP_PORT, xhttp_path, domain,
                         mode=xhttp_mode, decryption=decryption)
-    write_ws_config(os.path.join(config.XRAY_DIR, "ws.json"),
+    write_ws_config(ws_path_cfg,
                     uuid_, config.XRAY_WS_PORT, ws_path,
                     decryption=decryption)
 
-    from vwn.modules.sub import get_disabled_protocols
-    disabled = get_disabled_protocols()
     _re_render_nginx(domain=domain, stub=stub, grpc_service=grpc_service,
                      xhttp_path=xhttp_path, ws_path=ws_path,
                      proxy_host=proxy_host)
@@ -1029,15 +1633,17 @@ def provision_configs(domain: str, stub: str, reality_dest: str = "",
     config.vwn_conf_set("XHTTP_MODE", xhttp_mode)
     config.vwn_conf_set("REALITY_MODE", reality_mode)
     if reality_mode == "xhttp":
-        config.vwn_conf_set("REALITY_XHTTP_PATH", xhttp_path)
+        config.vwn_conf_set("REALITY_XHTTP_PATH", reality_xhttp_path)
         config.vwn_conf_set("REALITY_XHTTP_MODE", xhttp_mode)
     config.vwn_conf_set("REALITY_PUBKEY", pub)
     config.vwn_conf_set("SHORT_ID", short_id)
 
     if reality_mode == "xhttp":
-        set_reality_mode("xhttp", xhttp_path=xhttp_path, xhttp_mode=xhttp_mode,
-                         restart=False)
-    units = write_xray_units(include_ws=("ws" not in disabled))
+        set_reality_mode("xhttp", xhttp_path=reality_xhttp_path,
+                         xhttp_mode=xhttp_mode,
+                         restart=False, path=reality_path)
+    units = write_xray_units(include_ws=("ws" not in disabled),
+                             disabled=disabled)
 
     from vwn.modules.warp import reapply_warp
     reapply_warp()
@@ -1047,6 +1653,8 @@ def provision_configs(domain: str, stub: str, reality_dest: str = "",
     reapply_tor()
     from vwn.modules.relay import reapply_routing as reapply_relay
     reapply_relay()
+    _sync_disabled_configs(disabled)
+    _apply_privacy_configs()
 
     return {
         "uuid": uuid_, "grpc_service": grpc_service, "xhttp_path": xhttp_path,
@@ -1066,7 +1674,6 @@ def rebuild_configs(refresh_ip: bool = False) -> None:
     заменяется на DOMAIN. После пересборки нужен restart xray-reality.
     """
     from vwn.modules.sub import get_disabled_protocols
-    reality_disabled = "reality" in get_disabled_protocols()
     from vwn.cores import keystore
     keystore.repair_reality_pubkey()
 
@@ -1077,8 +1684,9 @@ def rebuild_configs(refresh_ip: bool = False) -> None:
     # установки до перехода на gRPC: WS_PATH/xray-ws/config.json → gRPC
     had_legacy = migrate_ws_to_grpc()
 
-    from vwn.modules.sub import get_disabled_protocols
-    domain = config.vwn_conf_get("DOMAIN")
+    disabled = get_disabled_protocols()
+    reality_disabled = "reality" in disabled
+    domain = resolve_domain_conf(config.vwn_conf_get("DOMAIN"))
     stub = config.vwn_conf_get("STUB_URL") or ""
     try:
         stub = validate_url(stub)
@@ -1088,16 +1696,10 @@ def rebuild_configs(refresh_ip: bool = False) -> None:
         config.vwn_conf_set("STUB_URL", stub)
     uuid_ = config.vwn_conf_get("UUID")
     raw_grpc_service = config.vwn_conf_get("GRPC_SERVICE")
-    try:
-        grpc_service = validate_grpc_service(raw_grpc_service or "")
-    except ValueError:
-        grpc_service = "grpc"
-        _logger.warning("GRPC_SERVICE=%r некорректен — используется grpc",
-                        raw_grpc_service)
-        config.vwn_conf_set("GRPC_SERVICE", grpc_service)
+    grpc_service = resolve_grpc_service_conf(raw_grpc_service)
     raw_xhttp = config.vwn_conf_get("XHTTP_PATH") or ""
     try:
-        xhttp_path = _norm_path(raw_xhttp)
+        xhttp_path = validate_public_path(raw_xhttp)
     except ValueError:
         xhttp_path = "/"
     if xhttp_path == "/":
@@ -1115,14 +1717,14 @@ def rebuild_configs(refresh_ip: bool = False) -> None:
         reality_port = config.REALITY_PUBLIC_PORT
     config.vwn_conf_set("REALITY_PORT", str(reality_port))
     xhttp_mode = config.vwn_conf_get("XHTTP_MODE") or "auto"
-    ws_disabled = "ws" in get_disabled_protocols()
+    ws_disabled = "ws" in disabled
     ws_on = (not had_legacy) and (not ws_disabled)
     raw_ws = config.vwn_conf_get("WS_PATH") or ""
     try:
-        ws_path = _norm_path(raw_ws)
+        ws_path = validate_public_path(raw_ws)
     except ValueError:
         ws_path = "/"
-    if ws_on and ws_path == "/":
+    if not had_legacy and (ws_path == "/" or ws_path == xhttp_path):
         ws_path = _norm_path(system.generate_random_path())
         _logger.warning("WS_PATH=%r некорректен — сгенерирован %s", raw_ws, ws_path)
         config.vwn_conf_set("WS_PATH", ws_path)
@@ -1131,15 +1733,14 @@ def rebuild_configs(refresh_ip: bool = False) -> None:
 
     reality_path = os.path.join(config.XRAY_DIR, "xray-reality.json")
     reality_disabled_path = reality_path + ".disabled"
-    r_cfg = _read_json(reality_path) or _read_json(reality_disabled_path)
-    private_key = ""
-    if r_cfg:
-        private_key = (r_cfg.get("inbounds", [{}])[0]
-                       .get("streamSettings", {}).get("realitySettings", {})
-                       .get("privateKey", ""))
+    # Приоритет: vwn.conf/keystore; старый JSON — только fallback.
+    private_key = keystore.reality_private_key() or ""
     if not private_key:
-        from vwn.cores import keystore
-        private_key = keystore.reality_private_key() or ""
+        r_cfg = _read_json(reality_path) or _read_json(reality_disabled_path)
+        if r_cfg:
+            private_key = (r_cfg.get("inbounds", [{}])[0]
+                           .get("streamSettings", {}).get("realitySettings", {})
+                           .get("privateKey", ""))
     if not private_key:
         raise RuntimeError("Reality private_key не найден (vwn.conf/xray-reality.json)")
     # Если Reality был отключён, пересборка не должна оставлять его выключенным
@@ -1149,68 +1750,59 @@ def rebuild_configs(refresh_ip: bool = False) -> None:
     server_name = domain
     config.vwn_conf_set("REALITY_DEST", f"{domain}:443")
     config.vwn_conf_set("XHTTP_PATH", xhttp_path)
-    reality_path = os.path.join(config.XRAY_DIR, "xray-reality.json")
-    if reality_disabled and os.path.isfile(reality_path):
-        os.remove(reality_path)
+    reality_path = _write_target("xray-reality.json", disabled)
     write_reality_config(reality_path, uuid_, server_name,
                           private_key, short_id, port=reality_port,
                           decryption=reality_decryption)
 
     reality_mode = config.vwn_conf_get("REALITY_MODE") or "tcp"
     if reality_mode != "tcp":
-        set_reality_mode(reality_mode, restart=False)
+        set_reality_mode(reality_mode, restart=False, path=reality_path)
 
-    write_grpc_config(os.path.join(config.XRAY_DIR, "grpc.json"),
+    grpc_path = _write_target("grpc.json", disabled)
+    write_grpc_config(grpc_path,
                        uuid_, config.XRAY_GRPC_PORT, grpc_service,
                        decryption=decryption)
-    write_xhttp_config(os.path.join(config.XRAY_DIR, "xhttp.json"),
+    xhttp_path_cfg = _write_target("xhttp.json", disabled)
+    write_xhttp_config(xhttp_path_cfg,
                         uuid_, config.XRAY_XHTTP_PORT, xhttp_path, domain,
                         mode=xhttp_mode, decryption=decryption)
 
-    if ws_on:
-        if not ws_path or ws_path == "/":
-            ws_path = _norm_path(system.generate_random_path())
-            config.vwn_conf_set("WS_PATH", ws_path)
-        write_ws_config(os.path.join(config.XRAY_DIR, "ws.json"),
+    written_paths = [reality_path, grpc_path, xhttp_path_cfg]
+    if not had_legacy:
+        ws_target = _write_target("ws.json", disabled)
+        write_ws_config(ws_target,
                         uuid_, config.XRAY_WS_PORT, ws_path,
                         decryption=decryption)
-        shell.run(["systemctl", "enable", "xray-ws"], check=False)
-    else:
-        p = os.path.join(config.XRAY_DIR, "ws.json")
-        if os.path.isfile(p):
-            os.rename(p, p + ".disabled")
-        shell.run(["systemctl", "disable", "xray-ws"], check=False)
-        shell.run(["systemctl", "stop", "xray-ws"], check=False)
+        written_paths.append(ws_target)
 
-    write_xray_units(include_ws=ws_on)
+    write_xray_units(include_ws=ws_on, disabled=disabled)
+    shell.run(["systemctl", "daemon-reload"], check=False)
+    for proto_name, svc in (("reality", "xray-reality"),
+                            ("grpc", "xray-grpc"),
+                            ("xhttp", "xray-xhttp"),
+                            ("ws", "xray-ws")):
+        if proto_name in disabled:
+            shell.run(["systemctl", "disable", svc], check=False)
+            shell.run(["systemctl", "stop", svc], check=False)
+        else:
+            shell.run(["systemctl", "enable", svc], check=False)
 
     # Валидация конфигов до рестарта (на dev-машине без xray пропускаем)
     if os.path.isfile(config.XRAY_BIN):
-        for _cfg_name in ("xray-reality.json", "grpc.json", "xhttp.json"):
-            _p = os.path.join(config.XRAY_DIR, _cfg_name)
-            if os.path.isfile(_p):
-                _r = shell.run([config.XRAY_BIN, "-test", "-config", _p],
-                               capture=True, check=False, timeout=15)
-                if _r is not None and _r.returncode != 0:
-                    raise RuntimeError(
-                        "Xray config invalid: %s\n%s" % (_cfg_name, (_r.stdout or _r.stderr or "").strip()[-500:])
-                    )
-        if ws_on and os.path.isfile(os.path.join(config.XRAY_DIR, "ws.json")):
-            _p = os.path.join(config.XRAY_DIR, "ws.json")
-            _r = shell.run([config.XRAY_BIN, "-test", "-config", _p],
-                           capture=True, check=False, timeout=15)
+        for _p in written_paths:
+            if not os.path.isfile(_p):
+                continue
+            _cfg_name = os.path.basename(_p)
+            _r = _xray_test_config(_p)
             if _r is not None and _r.returncode != 0:
                 raise RuntimeError(
-                    "Xray config invalid: ws.json\n%s" % ((_r.stdout or _r.stderr or "").strip()[-500:])
+                    "Xray config invalid: %s\n%s" % (_cfg_name, (_r.stdout or _r.stderr or "").strip()[-500:])
                 )
 
     from vwn.modules.users import apply_users_to_configs
     apply_users_to_configs(restart=False, backend="xray")
-    if reality_disabled:
-        os.replace(reality_path, reality_path + ".disabled")
     _re_render_nginx()
-    from vwn.modules.sub import rebuild_all_sub_files
-    rebuild_all_sub_files(refresh_ip=refresh_ip)
 
     from vwn.modules.warp import reapply_warp
     reapply_warp()
@@ -1220,6 +1812,10 @@ def rebuild_configs(refresh_ip: bool = False) -> None:
     reapply_tor()
     from vwn.modules.relay import reapply_routing as reapply_relay
     reapply_relay()
+    _sync_disabled_configs(disabled)
+    _apply_privacy_configs()
+    from vwn.modules.sub import rebuild_all_sub_files
+    rebuild_all_sub_files(refresh_ip=refresh_ip)
 
 
 # ── gRPC / XHTTP management ────────────────────────────────────────
@@ -1232,6 +1828,8 @@ def _re_render_nginx(**overrides) -> None:
         validate_domain(domain)
     except ValueError:
         _logger.warning("DOMAIN=%r некорректен — используется example.com", domain)
+        if domain == (config.vwn_conf_get("DOMAIN") or ""):
+            config.vwn_conf_set("DOMAIN", "example.com")
         domain = "example.com"
     stub = overrides.get("stub") or config.vwn_conf_get("STUB_URL") or "https://example.com/"
     try:
@@ -1239,21 +1837,17 @@ def _re_render_nginx(**overrides) -> None:
     except ValueError:
         _logger.warning("STUB_URL=%r некорректен — используется https://example.com", stub)
         stub = "https://example.com/"
-    grpc_service = (overrides.get("grpc_service")
-                    or config.vwn_conf_get("GRPC_SERVICE") or "grpc")
-    try:
-        grpc_service = validate_grpc_service(grpc_service)
-    except ValueError:
-        _logger.warning("GRPC_SERVICE=%r некорректен — используется grpc", grpc_service)
-        grpc_service = "grpc"
+    raw_grpc = (overrides.get("grpc_service")
+                or config.vwn_conf_get("GRPC_SERVICE") or "grpc")
+    grpc_service = resolve_grpc_service_conf(raw_grpc)
     if "xhttp_path" in overrides:
-        xhttp_path = (_norm_path(overrides["xhttp_path"])
-                      if overrides["xhttp_path"] else "/xhttp")
+        xhttp_path = (_conf_path(overrides["xhttp_path"] or "",
+                                 "/xhttp", "XHTTP_PATH") or "/xhttp")
     else:
         xhttp_path = _conf_path(config.vwn_conf_get("XHTTP_PATH") or "",
                                 "/xhttp", "XHTTP_PATH") or "/xhttp"
     if "ws_path" in overrides:
-        ws_path = _norm_path(overrides["ws_path"]) if overrides["ws_path"] else ""
+        ws_path = _conf_path(overrides["ws_path"] or "", "", "WS_PATH")
     else:
         ws_path = _conf_path(config.vwn_conf_get("WS_PATH") or "", "", "WS_PATH")
     proxy_host = overrides.get("proxy_host") or urlparse(stub).netloc or domain
@@ -1301,6 +1895,7 @@ def _re_render_nginx(**overrides) -> None:
                         nginx_xhttp_location(xhttp_path, config.XRAY_XHTTP_PORT)),
         XRAY_GRPC_PORT=config.XRAY_GRPC_PORT, XRAY_XHTTP_PORT=config.XRAY_XHTTP_PORT,
     )
+    _apply_privacy_configs()
 
 
 def _re_render_nginx_checked(**overrides) -> None:
@@ -1317,8 +1912,7 @@ def _re_render_nginx_checked(**overrides) -> None:
                 pass
         else:
             try:
-                with open(config.NGINX_LOOPBACK_CONF, "w", encoding="utf-8") as fh:
-                    fh.write(old_conf)
+                write_atomic(config.NGINX_LOOPBACK_CONF, old_conf, mode=0o644)
             except OSError as write_exc:
                 _logger.warning("не удалось откатить %s: %s",
                              config.NGINX_LOOPBACK_CONF, write_exc)
@@ -1327,7 +1921,46 @@ def _re_render_nginx_checked(**overrides) -> None:
             detail = ((exc.stderr or exc.stdout or "") or "").strip()[-500:]
         raise RuntimeError(f"nginx config invalid: {detail or exc}") from exc
 
+def _read_mihomo_grpc_xhttp_info() -> dict:
+    from vwn.modules.sub import get_disabled_protocols
+
+    disabled = get_disabled_protocols()
+
+    def _yaml_text(proto: str) -> str:
+        try:
+            with open(_mihomo_config_path(proto), encoding="utf-8") as fh:
+                return fh.read()
+        except OSError:
+            return ""
+
+    grpc_text = _yaml_text("grpc")
+    xhttp_text = _yaml_text("xhttp")
+    ws_text = _yaml_text("ws")
+    return {
+        "domain": config.vwn_conf_get("DOMAIN") or "",
+        "stub_url": config.vwn_conf_get("STUB_URL") or "",
+        "uuid": config.vwn_conf_get("UUID") or "",
+        "grpc_active": "grpc" not in disabled,
+        "xhttp_active": "xhttp" not in disabled,
+        "ws_active": "ws" not in disabled,
+        "ws_path": (config.vwn_conf_get("WS_PATH")
+                    or _yaml_scalar(ws_text, "ws-path") or ""),
+        "vless_encryption": config.vwn_conf_get("VLESS_ENCRYPTION") or "none",
+        "grpc_mode": config.vwn_conf_get("GRPC_MODE") or "gun",
+        "grpc_service": (config.vwn_conf_get("GRPC_SERVICE")
+                         or _yaml_scalar(grpc_text, "grpc-service-name") or ""),
+        "grpc_port": config.XRAY_GRPC_PORT,
+        "xhttp_path": (config.vwn_conf_get("XHTTP_PATH")
+                       or _yaml_xhttp_path(xhttp_text) or ""),
+        "xhttp_port": config.XRAY_XHTTP_PORT,
+        "xhttp_mode": config.vwn_conf_get("XHTTP_MODE") or "auto",
+        "xhttp_cdn_mode": config.vwn_conf_get("XHTTP_CDN_MODE") or "auto",
+    }
+
+
 def read_grpc_xhttp_info() -> dict:
+    if _mihomo_active():
+        return _read_mihomo_grpc_xhttp_info()
     grpc_cfg = _read_json(os.path.join(config.XRAY_DIR, "grpc.json"))
     xh_cfg = _read_json(os.path.join(config.XRAY_DIR, "xhttp.json"))
     ws_cfg = _read_json(os.path.join(config.XRAY_DIR, "ws.json"))
@@ -1369,21 +2002,76 @@ def update_uuid_all(new_uuid: str | None = None) -> str:
     from vwn.modules import users as usr
     usr.init_users_file()
     user_list = usr.list_users()
-    if user_list:
-        uuid_val = usr.rekey_user(1)
-        if uuid_val:
+    if _mihomo_active():
+        from vwn.cores import registry
+        backend = registry.get_core("mihomo")
+        if user_list:
+            with _mihomo_transaction(["UUID"]) as state:
+                users_snap = usr._snapshot_users_state()
+                try:
+                    uuid_val = usr.rekey_user(1)
+                    if not uuid_val:
+                        return ""
+                    # rekey_user уже применил users к YAML и мог перезапустить сервисы.
+                    state["services_restarted"] = True
+                    config.vwn_conf_set("UUID", uuid_val)
+                    backend.refresh(restart=False)
+                    _mihomo_commit(state, restart=True, rebuild_subs=True)
+                except BaseException:
+                    usr._restore_users_state(users_snap)
+                    raise
+            return uuid_val
+        uuid_val = new_uuid or generate_uuid()
+        from vwn.cores import registry
+        backend = registry.get_core("mihomo")
+        with _mihomo_transaction(["UUID"]) as state:
             config.vwn_conf_set("UUID", uuid_val)
-            from vwn.modules.sub import rebuild_all_sub_files
-            rebuild_all_sub_files()
+            backend.refresh(restart=False)
+            _mihomo_commit(state, restart=True, rebuild_subs=True)
+        return uuid_val
+    if user_list:
+        snap = usr._snapshot_users_state()
+        old_uuid = config.vwn_conf_get("UUID")
+        try:
+            uuid_val = usr.rekey_user(1)
+            if uuid_val:
+                config.vwn_conf_set("UUID", uuid_val)
+                from vwn.modules.sub import rebuild_all_sub_files
+                rebuild_all_sub_files()
+        except BaseException:
+            usr._restore_users_state(snap)
+            if old_uuid is None:
+                config.vwn_conf_del("UUID")
+            else:
+                config.vwn_conf_set("UUID", old_uuid)
+            try:
+                from vwn.cores import refresh
+                refresh.restart_active_services()
+            except Exception as exc:
+                _logger.warning(
+                    "не удалось перезапустить сервисы после отката UUID: %s",
+                    exc)
+            raise
+        _apply_privacy_configs()
         return uuid_val or ""
     uuid_val = new_uuid or generate_uuid()
     config.vwn_conf_set("UUID", uuid_val)
+    _apply_privacy_configs()
     return uuid_val
 
 
 def update_grpc_service(name: str) -> None:
     """Сменить serviceName gRPC (путь в nginx, grpc.json, подписки)."""
     name = validate_grpc_service(name)
+    if _mihomo_active():
+        _require_mihomo_protocol("grpc")
+        from vwn.cores import registry
+        backend = registry.get_core("mihomo")
+        with _mihomo_transaction(["GRPC_SERVICE"]) as state:
+            config.vwn_conf_set("GRPC_SERVICE", name)
+            backend.refresh(restart=False)
+            _mihomo_commit(state, restart=True, rebuild_subs=True)
+        return
     p = os.path.join(config.XRAY_DIR, "grpc.json")
     cfg = _read_json(p)
     if cfg is None:
@@ -1396,6 +2084,7 @@ def update_grpc_service(name: str) -> None:
     gs = ss.setdefault("grpcSettings", {})
     gs["serviceName"] = name
     _write_json(p, cfg)
+    _apply_privacy_configs()
     config.vwn_conf_set("GRPC_SERVICE", name)
     from vwn.modules.sub import rebuild_all_sub_files
     rebuild_all_sub_files()
@@ -1408,6 +2097,9 @@ def set_grpc_mode(mode: str) -> None:
     принимает оба (/Tun и /TunMulti), поэтому JSON и сервис не трогаем."""
     if mode not in ("gun", "multi"):
         raise ValueError("Режим gRPC: gun или multi")
+    if _mihomo_active():
+        _mihomo_set_client_mode("grpc", "GRPC_MODE", mode)
+        return
     if _read_json(os.path.join(config.XRAY_DIR, "grpc.json")) is None:
         raise RuntimeError("gRPC не установлен")
     config.vwn_conf_set("GRPC_MODE", mode)
@@ -1416,17 +2108,27 @@ def set_grpc_mode(mode: str) -> None:
 
 
 def update_xhttp_path(path: str) -> None:
+    path = validate_public_path(path, other_paths=_other_public_paths("xhttp"))
+    if _mihomo_active():
+        _require_mihomo_protocol("xhttp")
+        from vwn.cores import registry
+        backend = registry.get_core("mihomo")
+        with _mihomo_transaction(["XHTTP_PATH"]) as state:
+            config.vwn_conf_set("XHTTP_PATH", path)
+            backend.refresh(restart=False)
+            _mihomo_commit(state, restart=True, rebuild_subs=True)
+        return
     p = os.path.join(config.XRAY_DIR, "xhttp.json")
     cfg = _read_json(p)
     if cfg is None:
         raise RuntimeError("XHTTP не установлен")
-    path = _norm_path(path)
     _re_render_nginx_checked(xhttp_path=path)
     ib = cfg.get("inbounds", [{}])[0]
     ss = ib.setdefault("streamSettings", {})
     xhs = ss.setdefault("xhttpSettings", {})
     xhs["path"] = path
     _write_json(p, cfg)
+    _apply_privacy_configs()
     config.vwn_conf_set("XHTTP_PATH", path)
     from vwn.modules.sub import rebuild_all_sub_files
     rebuild_all_sub_files()
@@ -1442,6 +2144,15 @@ def update_domain(domain: str) -> None:
     затем вызывайте update_domain.
     """
     validate_domain(domain)
+    if _mihomo_active():
+        from vwn.cores import registry
+        backend = registry.get_core("mihomo")
+        with _mihomo_transaction(["DOMAIN", "REALITY_DEST"]) as state:
+            config.vwn_conf_set("DOMAIN", domain)
+            config.vwn_conf_set("REALITY_DEST", f"{domain}:443")
+            backend.refresh(restart=False)
+            _mihomo_commit(state, restart=True, rebuild_subs=True)
+        return
     _re_render_nginx_checked(domain=domain)
     config.vwn_conf_set("DOMAIN", domain)
     config.vwn_conf_set("REALITY_DEST", f"{domain}:443")
@@ -1451,6 +2162,7 @@ def update_domain(domain: str) -> None:
         if cfg is not None:
             cfg["inbounds"][0]["streamSettings"]["realitySettings"]["serverNames"] = [domain]
             _write_json(rp, cfg)
+    _apply_privacy_configs()
     if _read_json(p) is not None:
         shell.run(["systemctl", "restart", "xray-reality"], check=False)
     from vwn.modules.sub import rebuild_all_sub_files
@@ -1461,6 +2173,15 @@ def update_domain(domain: str) -> None:
 def update_stub_url(url: str) -> None:
     from urllib.parse import urlparse
     validate_url(url)
+    if _mihomo_active():
+        from vwn.cores import mihomo as mihomo_mod
+        with _mihomo_transaction(["STUB_URL"]) as state:
+            config.vwn_conf_set("STUB_URL", url)
+            users = mihomo_mod.users_mod.list_users()
+            params = mihomo_mod._params_from_conf(users)
+            mihomo_mod._render_nginx(params)
+            _mihomo_commit(state, restart=False, rebuild_subs=False)
+        return
     parsed = urlparse(url)
     proxy_host = parsed.netloc
     _re_render_nginx_checked(stub=url, proxy_host=proxy_host)
@@ -1575,36 +2296,88 @@ def _toggle_protocol(proto: str, on: bool) -> None:
         else:
             config.vwn_conf_set("DISABLED_PROTOCOLS", prev_disabled)
 
-    ws_unit_created = False
     if on:
-        if os.path.isfile(p + ".disabled"):
+        stale_disabled = False
+        if not os.path.isfile(p) and os.path.isfile(p + ".disabled"):
+            _sync_disabled_config(name)
             os.rename(p + ".disabled", p)
             renamed = True
-        if proto == "ws":
-            ws_unit = os.path.join(config.SYSTEMD_DIR, svc + ".service")
-            ws_unit_created = not os.path.isfile(ws_unit)
-            write_xray_units(include_ws=True, only=["xray-ws"])
-            try:
-                from vwn.modules import privacy
-                if privacy.flag_enabled():
-                    privacy._systemd_output(svc, "disable")
-            except Exception as exc:
-                _logger.warning("не удалось восстановить privacy drop-in %s: %s",
-                                svc, exc)
+        elif os.path.isfile(p) and os.path.isfile(p + ".disabled"):
+            # Активный конфиг свежее старой .disabled-копии — не затираем его.
+            stale_disabled = True
+        unit_path = os.path.join(config.SYSTEMD_DIR, svc + ".service")
+        unit_created = not os.path.isfile(unit_path)
+        if unit_created:
+            write_xray_units(include_ws=True, only=[svc], disabled=set())
+        dropin_dir = os.path.join(config.SYSTEMD_DIR, svc + ".service.d")
+        dropin_file = os.path.join(dropin_dir, "no-journal.conf")
+        dropin_existed = os.path.isfile(dropin_file)
+        privacy_written = False
+        privacy_dropins: list[str] = []
+        try:
+            from vwn.modules import privacy
+            if privacy.flag_enabled():
+                targets = list(privacy._services())
+                if svc not in targets:
+                    targets.append(svc)
+                for target_svc in targets:
+                    tdir = os.path.join(config.SYSTEMD_DIR,
+                                        target_svc + ".service.d")
+                    tfile = os.path.join(tdir, "no-journal.conf")
+                    existed = os.path.isfile(tfile)
+                    privacy._systemd_output(target_svc, "disable")
+                    if not existed and os.path.isfile(tfile):
+                        privacy_dropins.append(target_svc)
+                privacy_written = bool(privacy_dropins)
+        except Exception as exc:
+            _logger.warning("не удалось восстановить privacy drop-in %s: %s",
+                            svc, exc)
+        dropin_created = (not dropin_existed) and os.path.isfile(dropin_file)
+        if unit_created or privacy_written or dropin_created:
             shell.run(["systemctl", "daemon-reload"], check=False)
         _del_disabled(proto)
         try:
             _re_render_nginx_checked()
+            _apply_privacy_configs()
         except Exception:
             if renamed and os.path.isfile(p):
                 os.rename(p, p + ".disabled")
-            if ws_unit_created:
+            if unit_created:
                 try:
-                    os.remove(os.path.join(config.SYSTEMD_DIR, svc + ".service"))
+                    os.remove(unit_path)
                 except OSError:
                     pass
+                shutil.rmtree(dropin_dir, ignore_errors=True)
+                shell.run(["systemctl", "daemon-reload"], check=False)
+            elif dropin_created:
+                try:
+                    os.remove(dropin_file)
+                    os.rmdir(dropin_dir)
+                except OSError:
+                    pass
+                shell.run(["systemctl", "daemon-reload"], check=False)
+            removed_any = False
+            for target_svc in privacy_dropins:
+                tdir = os.path.join(config.SYSTEMD_DIR,
+                                    target_svc + ".service.d")
+                tfile = os.path.join(tdir, "no-journal.conf")
+                try:
+                    if os.path.isfile(tfile):
+                        os.remove(tfile)
+                        removed_any = True
+                    if os.path.isdir(tdir) and not os.listdir(tdir):
+                        os.rmdir(tdir)
+                except OSError:
+                    pass
+            if removed_any and not (unit_created or dropin_created):
+                shell.run(["systemctl", "daemon-reload"], check=False)
             _restore_disabled()
             raise
+        if stale_disabled:
+            try:
+                os.remove(p + ".disabled")
+            except OSError:
+                pass
         shell.run(["systemctl", "enable", svc], check=False)
         shell.run(["systemctl", "start", svc], check=False)
     else:
@@ -1616,6 +2389,7 @@ def _toggle_protocol(proto: str, on: bool) -> None:
         _add_disabled(proto)
         try:
             _re_render_nginx_checked()
+            _apply_privacy_configs()
         except Exception:
             if renamed and os.path.isfile(p + ".disabled"):
                 os.rename(p + ".disabled", p)
@@ -1653,17 +2427,27 @@ def enable_ws() -> None:
 
 
 def update_ws_path(path: str) -> None:
+    path = validate_public_path(path, other_paths=_other_public_paths("ws"))
+    if _mihomo_active():
+        _require_mihomo_protocol("ws")
+        from vwn.cores import registry
+        backend = registry.get_core("mihomo")
+        with _mihomo_transaction(["WS_PATH"]) as state:
+            config.vwn_conf_set("WS_PATH", path)
+            backend.refresh(restart=False)
+            _mihomo_commit(state, restart=True, rebuild_subs=True)
+        return
     p = os.path.join(config.XRAY_DIR, "ws.json")
     cfg = _read_json(p)
     if cfg is None:
         raise RuntimeError("WS не установлен")
-    path = _norm_path(path)
     _re_render_nginx_checked(ws_path=path)
     ib = cfg.get("inbounds", [{}])[0]
     ss = ib.setdefault("streamSettings", {})
     wss = ss.setdefault("wsSettings", {})
     wss["path"] = path
     _write_json(p, cfg)
+    _apply_privacy_configs()
     config.vwn_conf_set("WS_PATH", path)
     from vwn.modules.sub import rebuild_all_sub_files
     rebuild_all_sub_files()
@@ -1722,7 +2506,8 @@ def enable_vless_encryption(force_new_keys: bool = False) -> None:
     from vwn.cores import refresh, registry
     backend = registry.get_core()
     backend.rebuild()
-    refresh.restart_active_services()
+    if backend.name != "mihomo":
+        refresh.restart_active_services()
 
 
 def disable_vless_encryption() -> None:
@@ -1732,4 +2517,5 @@ def disable_vless_encryption() -> None:
     keystore.set("VLESS_DECRYPTION", "none", overwrite=True)
     backend = registry.get_core()
     backend.rebuild()
-    refresh.restart_active_services()
+    if backend.name != "mihomo":
+        refresh.restart_active_services()

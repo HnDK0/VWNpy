@@ -16,6 +16,7 @@ import concurrent.futures
 import urllib.request
 
 from vwn.core import config, shell
+from vwn.core.atomic import write_atomic
 
 
 def identify_os() -> str:
@@ -194,8 +195,7 @@ def _drop_zero_body_buffer(path: str) -> None:
             if not re.match(r"\s*client_body_buffer_size\s+0\s*;", ln)]
     if len(kept) == len(lines):
         return
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.writelines(kept)
+    write_atomic(path, "".join(kept), mode=0o644)
     print(f"info: убран client_body_buffer_size 0 из {path}")
 
 
@@ -243,8 +243,7 @@ def _write_nginx_unit() -> None:
     path = "/etc/systemd/system/nginx.service"
     if os.path.isfile(path):
         return
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(_NGINX_UNIT)
+    write_atomic(path, _NGINX_UNIT, mode=0o644)
 
 
 def _write_nginx_main_conf() -> None:
@@ -252,8 +251,7 @@ def _write_nginx_main_conf() -> None:
     tpl = os.path.join(os.path.dirname(__file__), "..", "data", "nginx_main.conf")
     with open(tpl, "r", encoding="utf-8") as fh:
         content = fh.read()
-    with open(config.NGINX_MAIN_CONF, "w", encoding="utf-8") as fh:
-        fh.write(content)
+    write_atomic(config.NGINX_MAIN_CONF, content, mode=0o644)
 
 
 def _target_tuple(version: str = NGINX_TARGET_VER) -> "tuple[int, int, int]":
@@ -374,29 +372,64 @@ def _create_xray_user() -> None:
 MMDB_FILE = "/usr/local/share/GeoLite2-Country.mmdb"
 XRAY_GEO_DIR = "/usr/local/share/xray"
 
+def _download_file_atomic(url: str, dest: str, *, conditional: bool,
+                          what: str, verb: str = "обновить") -> None:
+    """Скачать файл в tmp рядом с dest, проверить размер и заменить атомарно."""
+    directory = os.path.dirname(dest) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(dest)}.",
+                               suffix=".tmp", dir=directory)
+    os.close(fd)
+    try:
+        cmd = ["curl", "-fL", "--connect-timeout", "15", "--retry", "2"]
+        use_z = conditional and os.path.isfile(dest) and os.path.getsize(dest) > 0
+        if use_z:
+            cmd += ["-z", dest]
+        cmd += ["-o", tmp, url]
+        try:
+            r = shell.run(cmd, capture=True, check=False)
+        except OSError as exc:
+            print(f"warn: не удалось {verb} {what}: {exc}")
+            return
+        if r.returncode != 0:
+            detail = ((r.stderr or r.stdout or "") or "").strip()[:200]
+            print(f"warn: не удалось {verb} {what}: {detail}")
+            return
+        if not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
+            if use_z and os.path.isfile(dest) and os.path.getsize(dest) > 0:
+                # curl -z: файл не изменился (304) — оставляем существующий.
+                return
+            print(f"warn: не удалось {verb} {what}: пустой ответ")
+            return
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, dest)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
 def _install_geo_databases() -> None:
     """Скачать geoip.dat/geosite.dat + GeoLite2-Country.mmdb."""
     os.makedirs(XRAY_GEO_DIR, exist_ok=True)
     base = "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download"
     for dat in ("geoip.dat", "geosite.dat"):
-        dest = f"{XRAY_GEO_DIR}/{dat}"
-        cmd = ["curl", "-fL", "--connect-timeout", "15", "--retry", "2"]
-        if os.path.isfile(dest) and os.path.getsize(dest) > 0:
-            # Условный запрос: не скачивать заново, если файл актуален.
-            cmd += ["-z", dest]
-        cmd += [f"{base}/{dat}", "-o", dest]
-        r = shell.run(cmd, capture=True, check=False)
-        if r.returncode != 0:
-            print(f"warn: не удалось обновить {dat}: "
-                  f"{(r.stderr or r.stdout or '').strip()[:200]}")
-    if not os.path.isfile(MMDB_FILE):
-        os.makedirs(os.path.dirname(MMDB_FILE), exist_ok=True)
-        r = shell.run(["curl", "-fL", "--connect-timeout", "15", "--retry", "2",
-                       "https://github.com/P3TERX/GeoLite.mmdb/raw/download/GeoLite2-Country.mmdb",
-                       "-o", MMDB_FILE], capture=True, check=False)
-        if r.returncode != 0:
-            print(f"warn: не удалось скачать GeoLite2-Country.mmdb: "
-                  f"{(r.stderr or r.stdout or '').strip()[:200]}")
+        _download_file_atomic(f"{base}/{dat}", f"{XRAY_GEO_DIR}/{dat}",
+                              conditional=True, what=dat)
+    if not (os.path.isfile(MMDB_FILE) and os.path.getsize(MMDB_FILE) > 0):
+        _download_file_atomic(
+            "https://github.com/P3TERX/GeoLite.mmdb/raw/download/GeoLite2-Country.mmdb",
+            MMDB_FILE, conditional=False, what="GeoLite2-Country.mmdb",
+            verb="скачать")
+    for path in (f"{XRAY_GEO_DIR}/geoip.dat", f"{XRAY_GEO_DIR}/geosite.dat",
+                 MMDB_FILE):
+        if os.path.isfile(path):
+            try:
+                os.chmod(path, 0o644)
+            except OSError:
+                pass
 
 
 def _xray_service_units() -> list[str]:
@@ -420,53 +453,111 @@ def install_xray(version: "str | None" = None) -> None:
     `vwn update-xray` ничего не делал). version=None — latest.
     """
     _create_xray_user()
-    # Остановить работающие экземпляры перед заменой бинаря (иначе ETXTBSY)
-    for _svc in _xray_service_units():
-        shell.run(["systemctl", "stop", _svc], check=False)
-
     tag = _xray_arch_tag(platform.machine())
     if not tag:
-        shell.die(f"Неподдерживаемая архитектура: {platform.machine()}")
+        raise RuntimeError(f"Неподдерживаемая архитектура: {platform.machine()}")
     tmp = tempfile.mkdtemp(prefix="xray-")
+    new_tmp = None
+    stopped: list[str] = []
+    backed_up = False
+    replaced = False
+    match = None
+    _old_bin = config.XRAY_BIN + ".old"
     try:
         release = f"download/{version}" if version else "latest/download"
         zip_url = (f"https://github.com/XTLS/Xray-core/releases/{release}/"
                    f"Xray-linux-{tag}.zip")
         zip_path = os.path.join(tmp, "xray.zip")
-        shell.run(["curl", "-fL", "--connect-timeout", "30", "--retry", "2",
-                   zip_url, "-o", zip_path], check=True)
-        with zipfile.ZipFile(zip_path) as zf:
-            zf.extractall(tmp)
+        try:
+            shell.run(["curl", "-fL", "--connect-timeout", "30", "--retry", "2",
+                       zip_url, "-o", zip_path], check=True)
+        except (subprocess.CalledProcessError, OSError) as exc:
+            raise RuntimeError(f"не удалось скачать Xray-core: {exc}") from exc
+        try:
+            with zipfile.ZipFile(zip_path) as zf:
+                zf.extractall(tmp)
+        except (zipfile.BadZipFile, OSError) as exc:
+            raise RuntimeError(f"не удалось распаковать Xray-core: {exc}") from exc
         bin_src = os.path.join(tmp, "xray")
         if not (os.path.isfile(bin_src) and os.path.getsize(bin_src) > 0):
-            shell.die("не удалось извлечь бинарь xray")
-        os.makedirs(os.path.dirname(config.XRAY_BIN), exist_ok=True)
-        # Если бинарь занят (ETXTBSY), переименовываем старый и копируем новый
-        _old_bin = config.XRAY_BIN + ".old"
+            raise RuntimeError("не удалось извлечь бинарь xray")
+
+        # Готовим новый бинарь во временном файле рядом с целевым (та же ФС)
+        # и проверяем его до остановки сервисов.
+        bin_dir = os.path.dirname(config.XRAY_BIN) or "."
         try:
-            if os.path.exists(config.XRAY_BIN):
-                if os.path.exists(_old_bin):
-                    os.remove(_old_bin)
-                os.replace(config.XRAY_BIN, _old_bin)
-        except OSError:
-            pass
-        shutil.copy(bin_src, config.XRAY_BIN)
-        os.chmod(config.XRAY_BIN, 0o755)
+            os.makedirs(bin_dir, exist_ok=True)
+            fd, new_tmp = tempfile.mkstemp(prefix=".xray-", dir=bin_dir)
+            os.close(fd)
+            shutil.copyfile(bin_src, new_tmp)
+            os.chmod(new_tmp, 0o755)
+        except OSError as exc:
+            raise RuntimeError(f"не удалось подготовить бинарь xray: {exc}") from exc
+        try:
+            probe = shell.run([new_tmp, "version"], capture=True, check=False,
+                              timeout=10)
+        except OSError as exc:
+            raise RuntimeError(f"бинарь xray не запускается: {exc}") from exc
+        if probe.returncode != 0:
+            detail = (probe.stderr or probe.stdout or "").strip()[:200]
+            raise RuntimeError(f"бинарь xray не прошёл проверку: {detail}")
+        match = re.search(r"Xray\s+v?([0-9][^\s]*)",
+                          (probe.stdout or "") + (probe.stderr or ""))
+
+        # Определяем реально работающие юниты и останавливаем только их.
+        active_units: list[str] = []
+        for svc in _xray_service_units():
+            r = shell.run(["systemctl", "is-active", svc], capture=True,
+                          check=False)
+            if (r.stdout or "").strip() == "active":
+                active_units.append(svc)
+        for svc in active_units:
+            shell.run(["systemctl", "stop", svc], check=False)
+            stopped.append(svc)
+
+        # Старый бинарь сохраняем как .old, новый подменяем атомарно.
+        if os.path.exists(config.XRAY_BIN):
+            if os.path.exists(_old_bin):
+                os.remove(_old_bin)
+            os.replace(config.XRAY_BIN, _old_bin)
+            backed_up = True
+        os.replace(new_tmp, config.XRAY_BIN)
+        new_tmp = None
+        replaced = True
+
+        # Перезапустить остановленные юниты один раз, чтобы подхватить бинарь
+        if stopped:
+            shell.run(["systemctl", "daemon-reload"], check=False)
+            for svc in stopped:
+                shell.run(["systemctl", "restart", svc], check=False)
+    except Exception:
+        if replaced or backed_up:
+            try:
+                if backed_up:
+                    os.replace(_old_bin, config.XRAY_BIN)
+                else:
+                    os.remove(config.XRAY_BIN)
+            except OSError as exc:
+                print(f"warn: не удалось восстановить бинарь xray: {exc}")
+        if stopped:
+            try:
+                shell.run(["systemctl", "daemon-reload"], check=False)
+                for svc in stopped:
+                    shell.run(["systemctl", "restart", svc], check=False)
+            except Exception as exc:
+                print(f"warn: не удалось перезапустить сервисы xray: {exc}")
+        raise
     finally:
+        if new_tmp and os.path.exists(new_tmp):
+            try:
+                os.remove(new_tmp)
+            except OSError:
+                pass
         shutil.rmtree(tmp, ignore_errors=True)
-    if not shutil.which("xray"):
-        shell.die("xray не установился")
-    r = shell.run([config.XRAY_BIN, "version"], capture=True, check=False, timeout=10)
-    match = re.search(r"Xray\s+v?([0-9][^\s]*)", (r.stdout or "") + (r.stderr or ""))
+
     installed = version or (match.group(1) if match else "")
     if installed:
         config.vwn_conf_set("XRAY_VERSION", installed)
-    # Перезапустить юниты активного xray, чтобы подхватить новый бинарь
-    units = _xray_service_units()
-    if units:
-        shell.run(["systemctl", "daemon-reload"], check=False)
-        for _svc in units:
-            shell.run(["systemctl", "restart", _svc], check=False)
     # geo-базы качаем всегда (idempotent; нужны для routing)
     _install_geo_databases()
     # лог-директория для xray (конфиги пишут в /var/log/xray/*.log)

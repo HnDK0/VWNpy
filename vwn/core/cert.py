@@ -9,6 +9,7 @@ Reality на 443 сертификат НЕ требует (TLS без серти
   cf         — acme.sh --issue --dns dns_cf (нужны CF_Email + CF_Key)
 """
 
+import inspect
 import os
 
 from vwn.core import config, shell
@@ -55,29 +56,65 @@ def _acme_issue(domain: str, method: str, cert: str, key: str,
         _ensure_acme(home)
 
     issue = [acme, "--issue", "-d", domain, "--server", "letsencrypt"]
+    owned_rule = False
     if method == "cf":
         if not (cf_email and cf_key):
             shell.die("Для cert-method=cf нужны --cf-email и --cf-key")
         env = dict(os.environ, CF_Email=cf_email, CF_Key=cf_key)
         issue += ["--dns", "dns_cf"]
     else:  # standalone
-        from vwn.modules.security import ufw_allow, ufw_deny
-        ufw_allow(80, "tcp", "acme.sh standalone")
+        from vwn.modules import security
+        add_owned = getattr(security, "_ufw_add_owned_rule", None)
+        if add_owned is not None:
+            owned_rule = bool(add_owned(80, "tcp", "acme.sh standalone"))
+            if not owned_rule:
+                state_fn = getattr(security, "_ufw_rule_state", None)
+                if state_fn is not None:
+                    try:
+                        _, comments = state_fn(80, "tcp")
+                        owned_rule = "acme.sh standalone" in comments
+                    except Exception:
+                        pass
+        else:
+            security.ufw_allow(80, "tcp", "acme.sh standalone")
+            owned_rule = True
         env = os.environ
         issue += ["--standalone"]
     try:
-        shell.run(issue, check=True, env=env)
+        r = shell.run(issue, check=False, capture=True, env=env)
+        rc = getattr(r, "returncode", 1) if r is not None else 1
+        if rc not in (0, 2):
+            detail = ((getattr(r, "stderr", None)
+                       or getattr(r, "stdout", None) or "").strip())
+            raise RuntimeError(
+                f"acme.sh --issue завершился с кодом {rc}: "
+                f"{detail[:300] or 'нет вывода'}")
     finally:
         if method == "standalone":
-            from vwn.modules.security import ufw_deny
-            ufw_deny(80, "tcp")
+            _ufw_release_standalone(owned_rule)
 
+    chain = os.path.join(config.CERT_DIR, "chain.pem")
     shell.run([acme, "--install-cert", "-d", domain,
                "--fullchain-file", cert, "--key-file", key,
-               "--ca-file", os.path.join(config.CERT_DIR, "chain.pem")],
-              check=True)
+               "--ca-file", chain],
+              check=True, capture=True)
+    if not (os.path.isfile(cert) and os.path.isfile(key)):
+        raise RuntimeError("acme.sh не установил cert.pem/cert.key")
     os.chmod(key, 0o600)
-    os.chmod(os.path.join(config.CERT_DIR, "chain.pem"), 0o644)
+    os.chmod(chain, 0o644)
+    if os.name == "posix" and (os.stat(key).st_mode & 0o777) != 0o600:
+        raise RuntimeError("Не удалось выставить права 0600 на cert.key")
+
+
+def _ufw_release_standalone(owned: bool) -> None:
+    if not owned:
+        return
+    from vwn.modules import security
+    deny = security.ufw_deny
+    if "comment" in inspect.signature(deny).parameters:
+        deny(80, "tcp", "acme.sh standalone")
+    else:
+        deny(80, "tcp")
 
 
 def _ensure_acme(home: str) -> None:
@@ -105,4 +142,4 @@ def _ensure_acme(home: str) -> None:
         shell.die("acme.sh не установился: ни curl, ни git не сработали")
     # acme.sh defaults to ZeroSSL; switch to Let's Encrypt
     shell.run([acme, "--set-default-ca", "--server", "letsencrypt"],
-              check=False)
+              check=True, capture=True)

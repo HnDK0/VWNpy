@@ -37,9 +37,10 @@ def _has_outbound(tag: str) -> bool:
 
 def add_domain(tag: str, domain: str, routing_tag: str | None = None) -> bool:
     """Добавить домен в список. Возвращает False если туннель в Global/не установлен."""
+    from vwn.modules.tunnels import get_tunnel_mode
+
     validate_domain(domain)
     rt = routing_tag or tag
-    rules: list = []
     for path in _paths():
         if not os.path.isfile(path):
             continue
@@ -48,9 +49,9 @@ def add_domain(tag: str, domain: str, routing_tag: str | None = None) -> bool:
                 cfg = json.load(f)
         except (OSError, ValueError):
             continue
-        rules.extend(cfg.get("routing", {}).get("rules", []))
-    if _is_global(rules, rt):
-        return False
+        if get_tunnel_mode(cfg, rt) == "Global":
+            _err.print(f"_domains: туннель {tag} в режиме Global — домен не добавлен")
+            return False
     if not _has_outbound(rt):
         _err.print(f"_domains: outbound {rt} не найден — домен не добавлен")
         return False
@@ -90,11 +91,14 @@ def _is_global(rules: list, tag: str) -> bool:
 
 
 def _apply(tag: str, routing_tag: str | None = None) -> bool:
-    from vwn.modules.tunnels import insert_before_catchall
+    from vwn.modules.tunnels import get_tunnel_mode, insert_before_catchall
 
     domains = list_domains(tag)
     rt = routing_tag or tag
+    if not domains and config.vwn_conf_get(f"{tag.upper()}_TUNNEL_MODE") == "Split":
+        config.vwn_conf_del(f"{tag.upper()}_TUNNEL_MODE")
     has_outbound = False
+    global_blocked = False
     for path in _paths():
         if not os.path.isfile(path):
             continue
@@ -106,30 +110,45 @@ def _apply(tag: str, routing_tag: str | None = None) -> bool:
         if not any(o.get("tag") == rt for o in cfg.get("outbounds", []) or []):
             continue
         has_outbound = True
-        rules = cfg.setdefault("routing", {}).setdefault("rules", [])
-        if _is_global(rules, rt):
+        if get_tunnel_mode(cfg, rt) == "Global":
+            global_blocked = True
             continue
+        routing = cfg.get("routing")
+        if not isinstance(routing, dict):
+            routing = {}
+            cfg["routing"] = routing
+        rules = routing.setdefault("rules", [])
         if not domains:
             # Удаляем только Split routing rule, outbound оставляем
-            cfg["routing"]["rules"] = [
+            new_rules = [
                 r for r in rules
                 if not (r.get("outboundTag") == rt
                         and not r.get("inboundTag")
                         and "domain" in r)]
+            changed = new_rules != rules
+            rules = new_rules
+            routing["rules"] = rules
         else:
             domains_json = [f"domain:{d}" for d in domains]
             updated = False
+            changed = False
             for r in rules:
                 if (r.get("outboundTag") == rt
                         and not r.get("inboundTag")
                         and r.get("port") != "0-65535"):
-                    r["domain"] = domains_json
-                    r.pop("port", None)
+                    if r.get("domain") != domains_json or "port" in r:
+                        r["domain"] = domains_json
+                        r.pop("port", None)
+                        changed = True
                     updated = True
             if not updated:
                 insert_before_catchall(
                     rules, {"type": "field", "domain": domains_json, "outboundTag": rt})
-        write_atomic(path, json.dumps(cfg, indent=2, ensure_ascii=False))
+                changed = True
+        if changed:
+            write_atomic(path, json.dumps(cfg, indent=2, ensure_ascii=False))
+    if domains and has_outbound and not global_blocked:
+        config.vwn_conf_set(f"{tag.upper()}_TUNNEL_MODE", "Split")
     if not has_outbound:
         _err.print(f"_domains: outbound {rt} не найден — правило не обновлено")
     from vwn.core import tunnel_state

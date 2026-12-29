@@ -253,7 +253,11 @@ def add_domain_flow(tag: str) -> None:
     d = input("> ").strip()
     if d:
         from vwn.modules._domains import add_domain
-        ok = add_domain(tag, d)
+        try:
+            ok = add_domain(tag, d)
+        except ValueError as exc:
+            console.print(f"  Ошибка: {exc}", style="red", markup=False)
+            return
         if ok:
             console.print(f"  [bright_green]Добавлен: {d}[/]")
         else:

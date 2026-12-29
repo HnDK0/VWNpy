@@ -27,13 +27,14 @@ def full_remove() -> None:
     if input('Введите "yes" для подтверждения: ').strip() != "yes":
         return
     remove_cert = confirm("Удалить SSL сертификат?")
-    services = [config.NGINX_SERVICE]
+    core_services: list[str] = []
     for name in config.CORE_NAMES:
         try:
-            services.extend(registry.get_core(name).services)
+            core_services.extend(
+                f"{svc}.service" for svc in registry.get_core(name).services)
         except ValueError:
             continue
-    for svc in services:
+    for svc in backup.full_remove_services(core_services):
         shell.run(["systemctl", "stop", svc], check=False)
         shell.run(["systemctl", "disable", svc], check=False)
     paths = backup.full_remove_paths()
@@ -60,8 +61,13 @@ def _rebuild_configs() -> None:
         wait_key()
         return
     run_cmd(["systemctl", "daemon-reload"])
-    refresh.restart_active_services()
-    run_cmd(["systemctl", "restart", config.NGINX_SERVICE])
+    if backend.name == "mihomo":
+        # MihomoBackend.rebuild() уже перезапустил активные сервисы mihomo.
+        run_cmd(["nginx", "-t"])
+        run_cmd(["systemctl", "reload", config.NGINX_SERVICE])
+    else:
+        refresh.restart_active_services()
+        run_cmd(["systemctl", "restart", config.NGINX_SERVICE])
     console.print("[bright_green]Конфиги пересобраны из текущих параметров[/]")
     wait_key()
 
@@ -91,7 +97,14 @@ def _manage_core() -> None:
         wait_key()
 
     def do_update() -> None:
-        run_task("Обновление ядра", lambda: registry.get_core().install())
+        def _update() -> None:
+            backend = registry.get_core()
+            if backend.name == "mihomo":
+                backend.install(latest=True)
+                backend.restart_services()
+            else:
+                backend.install()
+        run_task("Обновление ядра", _update)
         wait_key()
 
     def build() -> list[tuple[str, Callable[[], object]]]:
@@ -153,7 +166,11 @@ def _manage_warp() -> None:
         console.print("  Домен для добавления:")
         d = input("> ").strip()
         if d:
-            ok = _ad(d)
+            try:
+                ok = _ad(d)
+            except ValueError as exc:
+                console.print(f"  Ошибка: {exc}", style="red", markup=False)
+                return
             if ok:
                 console.print(f"  [bright_green]Добавлен: {d}[/]")
             else:
@@ -227,7 +244,7 @@ def _manage_warp() -> None:
             console.print("  [yellow]WARP не установлен[/]")
             return
         mode = get_tunnel_mode_current("warp")
-        if mode != "OFF":
+        if not st.get("stopped") and mode != "OFF":
             run_task("Остановка WARP", _stop)
         else:
             run_task("Запуск WARP", _start)
@@ -369,6 +386,22 @@ def _manage_tor() -> None:
                   })
 
 
+def _free_local_port(preferred: int = 19999) -> int:
+    """Свободный локальный TCP-порт (19999, если свободен)."""
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("127.0.0.1", preferred))
+            return preferred
+        except OSError:
+            pass
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
 def _manage_relay() -> None:
     def check_ip() -> None:
         import json
@@ -383,51 +416,91 @@ def _manage_relay() -> None:
         host = s.get("host", "")
         port = s.get("port", 0)
         if proto in ("socks", "socks5"):
-            r = subprocess.run(["curl", "-fL", "--max-time", "15",
-                                "--socks5-hostname", f"{host}:{port}",
-                                "https://api.ipify.org"],
-                               capture_output=True, text=True, timeout=20)
+            try:
+                r = subprocess.run(["curl", "-fL", "--max-time", "15",
+                                    "--socks5-hostname", f"{host}:{port}",
+                                    "https://api.ipify.org"],
+                                   capture_output=True, text=True, timeout=20)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                console.print(f"  Ошибка: {exc}", style="red", markup=False)
+                return
             ip = r.stdout.strip() if r.returncode == 0 else "N/A"
             console.print(f"  Relay IP: {ip}")
             if r.returncode != 0:
                 err = r.stderr.strip()[:200] if r.stderr.strip() else f"curl exit {r.returncode}"
                 console.print(f"  Ошибка: {err}", style="red", markup=False)
             return
+        if not os.path.isfile(config.XRAY_BIN):
+            console.print(
+                f"  [red]xray не найден ({config.XRAY_BIN}) — "
+                "проверка Relay недоступна[/]", markup=False)
+            return
         from vwn.modules.relay import _build_outbound as _bo
         ob = _bo(s)
+        local_port = _free_local_port()
         tmp_cfg = {"log": {"loglevel": "none"},
-                   "inbounds": [{"port": 19999, "listen": "127.0.0.1",
+                   "inbounds": [{"port": local_port, "listen": "127.0.0.1",
                                  "protocol": "socks",
                                  "settings": {"auth": "noauth", "udp": False}}],
                    "outbounds": [ob]}
-        os.makedirs("/usr/local/etc/xray", exist_ok=True)
-        fd, p = tempfile.mkstemp(prefix="relay_test_", dir="/usr/local/etc/xray")
-        os.close(fd)
-        os.chmod(p, 0o600)
-        with open(p, "w") as f:
-            json.dump(tmp_cfg, f)
         proc = None
         r = None
+        err = ""
         try:
-            proc = subprocess.Popen(["/usr/local/bin/xray", "run", "-config", p])
-            time.sleep(3)
-            r = subprocess.run(["curl", "-fL", "--max-time", "15",
-                                "--socks5-hostname", "127.0.0.1:19999",
-                                "https://api.ipify.org"],
-                               capture_output=True, text=True, timeout=20)
+            os.makedirs(config.XRAY_DIR, exist_ok=True)
+            fd, p = tempfile.mkstemp(prefix="relay_test_", suffix=".json",
+                                     dir=config.XRAY_DIR)
+            os.close(fd)
+        except OSError as exc:
+            console.print(f"  Ошибка: не удалось создать временный конфиг: {exc}",
+                          style="red", markup=False)
+            return
+        try:
+            os.chmod(p, 0o600)
+            with open(p, "w") as f:
+                json.dump(tmp_cfg, f)
+            proc = subprocess.Popen(
+                [config.XRAY_BIN, "run", "-config", p],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            deadline = time.monotonic() + 5.0
+            ready = False
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    err = f"xray завершился с кодом {proc.returncode}"
+                    break
+                if shell.port_listening(local_port, timeout=0.5):
+                    ready = True
+                    break
+                time.sleep(0.2)
+            if not ready:
+                err = err or f"xray не открыл порт 127.0.0.1:{local_port}"
+            else:
+                r = subprocess.run(["curl", "-fL", "--max-time", "15",
+                                    "--socks5-hostname", f"127.0.0.1:{local_port}",
+                                    "https://api.ipify.org"],
+                                   capture_output=True, text=True, timeout=20)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            err = str(exc)
         finally:
-            if proc:
-                proc.kill()
+            if proc is not None:
+                try:
+                    proc.kill()
+                    proc.wait()
+                except OSError:
+                    pass
             try:
                 os.remove(p)
             except OSError:
                 pass
-        if r is None:
-            r = subprocess.CompletedProcess([], 1, "", "")
-        ip = r.stdout.strip() if r.returncode == 0 else "N/A"
+        ip = r.stdout.strip() if r is not None and r.returncode == 0 else "N/A"
         console.print(f"  Relay IP: {ip}")
-        if r.returncode != 0:
-            err = r.stderr.strip()[:200] if r.stderr.strip() else f"curl exit {r.returncode}"
+        if r is None or r.returncode != 0:
+            if not err:
+                if r is not None:
+                    err = (r.stderr.strip()[:200] if r.stderr.strip()
+                           else f"curl exit {r.returncode}")
+                else:
+                    err = "проверка не выполнена"
             console.print(f"  Ошибка: {err}", style="red", markup=False)
 
     def edit_domains() -> None:

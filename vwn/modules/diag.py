@@ -73,7 +73,6 @@ def _cert_info() -> str:
 def _config_summary() -> str:
     from vwn.modules import users as _usr
     from vwn.modules import xray
-    _usr.init_users_file()
     users_list = _usr.list_users()
     users_info = f"{len(users_list)} user(s)"
     if users_list:

@@ -384,54 +384,85 @@ def rules(proxy_tags: set[str]) -> list[str]:
 
 
 def _listener_configs() -> list[dict]:
-    """Все конфиги-источники inbound'ов (включая .disabled и runtime-проекцию)."""
+    """Конфиги-источники listener'ов в порядке приоритета.
+
+    xray: активные JSON > runtime/state > .disabled; mihomo: только state
+    (read-only, без миграции и записи).
+    """
     from vwn.core import tunnel_state
+    if config.core_name() == "mihomo":
+        return [tunnel_state.load_effective()]
     configs: list[dict] = []
     for name in config.XRAY_CONFIG_FILES:
-        for suffix in ("", ".disabled"):
-            path = os.path.join(config.XRAY_DIR, name + suffix)
-            if not os.path.isfile(path):
-                continue
-            cfg = _read_json(path)
-            if cfg is not None:
-                configs.append(cfg)
-    runtime = tunnel_state.runtime_file()
-    if os.path.isfile(runtime):
-        cfg = _read_json(runtime)
+        path = os.path.join(config.XRAY_DIR, name)
+        if not os.path.isfile(path):
+            continue
+        cfg = _read_json(path)
         if cfg is not None:
             configs.append(cfg)
-    state_data = tunnel_state.load()
-    if state_data.get("inbounds"):
-        configs.append(state_data)
+    configs.append(tunnel_state.load_effective())
+    for name in config.XRAY_CONFIG_FILES:
+        path = os.path.join(config.XRAY_DIR, name + ".disabled")
+        if not os.path.isfile(path):
+            continue
+        cfg = _read_json(path)
+        if cfg is not None:
+            configs.append(cfg)
     return configs
+
+
+def _listeners_from_cfg(cfg: dict) -> list[tuple[str, dict]]:
+    result: list[tuple[str, dict]] = []
+    for listener in cfg.get("listeners", []) or []:
+        if not isinstance(listener, dict):
+            continue
+        protocol = listener.get("protocol", listener.get("type", "socks"))
+        if protocol != "socks":
+            continue
+        port = listener.get("port", 0)
+        name = listener.get("tag") or listener.get("name") or f"socks-{port}"
+        result.append((name, {
+            "name": name,
+            "type": "socks",
+            "listen": listener.get("listen", "127.0.0.1"),
+            "port": port,
+        }))
+    for inbound in cfg.get("inbounds", []) or []:
+        if not isinstance(inbound, dict) or inbound.get("protocol") != "socks":
+            continue
+        port = inbound.get("port", 0)
+        name = inbound.get("tag") or f"socks-{port}"
+        result.append((name, {
+            "name": name,
+            "type": "socks",
+            "listen": inbound.get("listen", "127.0.0.1"),
+            "port": port,
+        }))
+    return result
+
+
+def listeners_from_configs(configs: list[dict]) -> list[dict]:
+    result = []
+    seen: set[str] = set()
+    for cfg in configs:
+        for name, listener in _listeners_from_cfg(cfg):
+            if name in seen:
+                continue
+            seen.add(name)
+            result.append(listener)
+    return result
 
 
 def listeners() -> list[dict]:
     """SOCKS-inbound'ы Xray (WARP health-check) как mihomo listeners."""
-    result = []
-    seen = set()
-    for cfg in _listener_configs():
-        for inbound in cfg.get("inbounds", []) or []:
-            if not isinstance(inbound, dict):
-                continue
-            if inbound.get("protocol") != "socks":
-                continue
-            key = (inbound.get("tag", ""), inbound.get("port"))
-            if key in seen:
-                continue
-            seen.add(key)
-            name = inbound.get("tag") or f"socks-{inbound.get('port')}"
-            result.append({
-                "name": name,
-                "type": "socks",
-                "listen": inbound.get("listen", "127.0.0.1"),
-                "port": inbound.get("port", 0),
-            })
-    return result
+    return listeners_from_configs(_listener_configs())
+
+
+def state_from_configs(configs: list[dict]) -> tuple[list[dict], list[str], list[dict]]:
+    px = _proxies_from(configs)
+    tags = {p["name"] for p in px}
+    return px, _rules_from(configs, tags), listeners_from_configs(configs)
 
 
 def state() -> tuple[list[dict], list[str], list[dict]]:
-    configs = _configs()
-    px = _proxies_from(configs)
-    tags = {p["name"] for p in px}
-    return px, _rules_from(configs, tags), listeners()
+    return state_from_configs(_configs())

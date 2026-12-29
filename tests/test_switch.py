@@ -1,3 +1,4 @@
+import logging
 import subprocess
 
 import pytest
@@ -495,6 +496,186 @@ def test_port_listening_uses_socket(monkeypatch):
     )
     assert switch._port_listening(50001) is False
     assert calls == [50001]
+
+
+class _Res:
+    def __init__(self, rc=0, out=""):
+        self.returncode = rc
+        self.stdout = out
+        self.stderr = ""
+
+
+def _conf_values(values):
+    return lambda key: values.get(key)
+
+
+def test_transport_ok_skips_with_vless_encryption(monkeypatch, caplog):
+    calls = []
+    monkeypatch.setattr(switch.config, "vwn_conf_get", _conf_values({
+        "VLESS_DECRYPTION": "mlkem768x25519plus.native.600s.abc",
+        "DOMAIN": "vpn.example.com",
+    }))
+    monkeypatch.setattr(switch.shell, "run",
+                        lambda *a, **k: calls.append(a) or _Res(0, "200"))
+    with caplog.at_level(logging.INFO):
+        assert switch._transport_ok() is None
+    assert calls == []
+    assert any("skipped" in r.message for r in caplog.records)
+
+
+def test_transport_ok_skips_when_curl_missing(monkeypatch, caplog):
+    monkeypatch.setattr(switch.config, "vwn_conf_get", _conf_values({
+        "VLESS_DECRYPTION": "none",
+        "DOMAIN": "vpn.example.com",
+        "GRPC_SERVICE": "svc",
+    }))
+    monkeypatch.setattr(switch, "_disabled_protocols", lambda: set())
+    monkeypatch.setattr(switch.shell, "run", lambda *a, **k: _Res(127, ""))
+    with caplog.at_level(logging.WARNING):
+        assert switch._transport_ok() is None
+    assert any("curl" in r.message for r in caplog.records)
+
+    def missing(*a, **k):
+        raise FileNotFoundError("curl")
+
+    monkeypatch.setattr(switch.shell, "run", missing)
+    assert switch._transport_ok() is None
+
+
+def test_transport_ok_xhttp_timeout_retried_once_then_fails(monkeypatch):
+    calls = []
+
+    def timeout(cmd, *a, **k):
+        calls.append(list(cmd))
+        return _Res(28, "000")
+
+    monkeypatch.setattr(switch.config, "vwn_conf_get", _conf_values({
+        "VLESS_DECRYPTION": "none",
+        "DOMAIN": "vpn.example.com",
+        "XHTTP_PATH": "/xhttp",
+    }))
+    monkeypatch.setattr(switch, "_disabled_protocols", lambda: set())
+    monkeypatch.setattr(switch.shell, "run", timeout)
+    assert switch._transport_ok() is False
+    assert len(calls) == 2
+
+    calls.clear()
+    responses = [_Res(28, "000"), _Res(0, "200")]
+    monkeypatch.setattr(switch.shell, "run",
+                        lambda *a, **k: calls.append(1) or responses.pop(0))
+    assert switch._transport_ok() is True
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("code", ["502", "503", "504"])
+def test_transport_ok_bad_gateway_fails_without_retry(monkeypatch, code):
+    calls = []
+    monkeypatch.setattr(switch.config, "vwn_conf_get", _conf_values({
+        "VLESS_DECRYPTION": "none",
+        "DOMAIN": "vpn.example.com",
+        "XHTTP_PATH": "/xhttp",
+    }))
+    monkeypatch.setattr(switch, "_disabled_protocols", lambda: set())
+    monkeypatch.setattr(switch.shell, "run",
+                        lambda *a, **k: calls.append(1) or _Res(0, code))
+    assert switch._transport_ok() is False
+    assert len(calls) == 1
+
+
+def test_transport_ok_grpc_not_200_fails(monkeypatch):
+    monkeypatch.setattr(switch.config, "vwn_conf_get", _conf_values({
+        "VLESS_DECRYPTION": "none",
+        "DOMAIN": "vpn.example.com",
+        "GRPC_SERVICE": "svc",
+    }))
+    monkeypatch.setattr(switch, "_disabled_protocols", lambda: set())
+    monkeypatch.setattr(switch.shell, "run", lambda *a, **k: _Res(0, "404"))
+    assert switch._transport_ok() is False
+
+
+def test_transport_ok_success(monkeypatch):
+    monkeypatch.setattr(switch.config, "vwn_conf_get", _conf_values({
+        "VLESS_DECRYPTION": "none",
+        "DOMAIN": "vpn.example.com",
+        "GRPC_SERVICE": "svc",
+        "XHTTP_PATH": "/xhttp",
+    }))
+    monkeypatch.setattr(switch, "_disabled_protocols", lambda: set())
+    monkeypatch.setattr(switch.shell, "run", lambda *a, **k: _Res(0, "200"))
+    assert switch._transport_ok() is True
+
+
+def test_transport_ok_nothing_to_check_is_skipped(monkeypatch):
+    monkeypatch.setattr(switch.config, "vwn_conf_get", _conf_values({
+        "VLESS_DECRYPTION": "none",
+        "DOMAIN": "vpn.example.com",
+    }))
+    monkeypatch.setattr(switch, "_disabled_protocols", lambda: {"grpc", "xhttp"})
+    monkeypatch.setattr(switch.shell, "run",
+                        lambda *a, **k: pytest.fail("curl не должен вызываться"))
+    assert switch._transport_ok() is None
+
+
+def test_reality_tls_ok_returns_none_when_openssl_unavailable(monkeypatch):
+    monkeypatch.setattr(switch.config, "vwn_conf_get", _conf_values({
+        "DOMAIN": "vpn.example.com",
+    }))
+    monkeypatch.setattr(switch.shell, "run", lambda *a, **k: _Res(127, ""))
+    assert switch._reality_tls_ok() is None
+
+    def missing(*a, **k):
+        raise FileNotFoundError("openssl")
+
+    monkeypatch.setattr(switch.shell, "run", missing)
+    assert switch._reality_tls_ok() is None
+
+    monkeypatch.setattr(switch.shell, "run", lambda *a, **k: _Res(1, ""))
+    assert switch._reality_tls_ok() is False
+
+
+def test_healthy_logs_and_skips_none_probes(monkeypatch, caplog):
+    monkeypatch.setattr(switch.shell, "service_active", lambda svc: True)
+    monkeypatch.setattr(switch.shell, "port_listening", lambda *a, **k: True)
+    monkeypatch.setattr(switch, "_disabled_protocols", lambda: set())
+    monkeypatch.setattr(switch, "_reality_tls_ok", lambda: None)
+    monkeypatch.setattr(switch, "_transport_ok", lambda: None)
+    with caplog.at_level(logging.INFO):
+        assert switch._healthy(("xray-reality",)) == []
+    assert any("skipped" in r.message for r in caplog.records)
+
+    monkeypatch.setattr(switch, "_transport_ok", lambda: False)
+    assert switch._healthy(("xray-reality",)) == ["transport"]
+
+    monkeypatch.setattr(switch, "_transport_ok", lambda: True)
+    monkeypatch.setattr(switch, "_reality_tls_ok", lambda: False)
+    assert switch._healthy(("xray-reality",)) == ["xray-reality"]
+
+
+def test_backup_core_mihomo_copies_nested_yaml_and_conf(tmp_path, monkeypatch):
+    from vwn.cores.mihomo import MihomoBackend
+
+    mdir = tmp_path / "mihomo"
+    nested = []
+    for key in ("reality", "grpc", "xhttp", "ws"):
+        path = mdir / key / f"{key}.yaml"
+        path.parent.mkdir(parents=True)
+        path.write_text(f"key: {key}\n", encoding="utf-8")
+        nested.append(str(path))
+    config.vwn_conf_set("DOMAIN", "vpn.example.com")
+    copies = []
+    monkeypatch.setattr(switch.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(switch.os, "makedirs", lambda *a, **k: None)
+    monkeypatch.setattr(switch.shutil, "copy2",
+                        lambda src, dst: copies.append((str(src), str(dst))))
+
+    switch._backup_core(MihomoBackend())
+
+    sources = {src for src, _ in copies}
+    assert set(nested) <= sources
+    assert config.vwn_conf_path() in sources
+    dests = {dst for _, dst in copies}
+    assert len(dests) == 1
+    assert next(iter(dests)).endswith("-mihomo")
 
 
 def test_systemctl_units_falls_back_when_batch_fails(monkeypatch):

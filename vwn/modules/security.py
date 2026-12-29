@@ -2,10 +2,13 @@
 
 import os
 import re
+import shlex
 import shutil
 import time
+from collections import namedtuple
 
 from vwn.core import config, shell
+from vwn.core.atomic import write_atomic
 
 
 # ── BBR ────────────────────────────────────────────────────────────
@@ -36,28 +39,129 @@ def bbr_enable() -> None:
 
 _F2B_JAIL_LOCAL = "/etc/fail2ban/jail.local"
 
-_F2B_CONFIG = """[DEFAULT]
-ignoreip = 127.0.0.1/8 ::1
-bantime = 3600
-findtime = 600
-maxretry = 5
+_F2B_SECTIONS = {
+    "DEFAULT": {
+        "ignoreip": "127.0.0.1/8 ::1",
+        "bantime": "3600",
+        "findtime": "600",
+        "maxretry": "5",
+    },
+    "sshd": {
+        "enabled": "true",
+        "port": "ssh",
+        "logpath": "%(sshd_log)s",
+        "backend": "systemd",
+    },
+}
 
-[sshd]
-enabled = true
-port = ssh
-logpath = %(sshd_log)s
-backend = systemd
-"""
+_WEBJAIL_SECTIONS = {
+    "nginx-probe": {
+        "enabled": "true",
+        "port": "http,https",
+        "filter": "nginx-probe",
+        "logpath": "/var/log/nginx/access.log",
+        "maxretry": "10",
+        "findtime": "600",
+        "bantime": "3600",
+    },
+}
+
+_JAIL_HEADER_RE = re.compile(r"^\s*\[([^\[\]]+)\]\s*$")
+_JAIL_KEY_RE = re.compile(r"^\s*([^=:#;\s]+)\s*[=:]")
+
+
+def _ensure_jail_sections(
+    path: str, sections: "dict[str, dict[str, str]]"
+) -> bool:
+    """Добавить/обновить секции jail.local, сохранив остальной текст."""
+    old = ""
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8") as fh:
+            old = fh.read()
+    lines = old.splitlines()
+    for name, kv in sections.items():
+        header_idxs = []
+        for i, line in enumerate(lines):
+            m = _JAIL_HEADER_RE.match(line)
+            if m and m.group(1).strip() == name:
+                header_idxs.append(i)
+        if not header_idxs:
+            if lines and lines[-1].strip():
+                lines.append("")
+            lines.append(f"[{name}]")
+            lines.extend(f"{k} = {v}" for k, v in kv.items())
+            continue
+        header_idx = header_idxs[0]
+        # старый _append_if_missing мог оставить дубли секций — убираем их
+        for dup_idx in reversed(header_idxs[1:]):
+            end = len(lines)
+            for j in range(dup_idx + 1, len(lines)):
+                if _JAIL_HEADER_RE.match(lines[j]):
+                    end = j
+                    break
+            del lines[dup_idx:end]
+        end = len(lines)
+        for j in range(header_idx + 1, len(lines)):
+            if _JAIL_HEADER_RE.match(lines[j]):
+                end = j
+                break
+        remaining = dict(kv)
+        body = []
+        for line in lines[header_idx + 1:end]:
+            m = _JAIL_KEY_RE.match(line)
+            if m and m.group(1) in kv:
+                key = m.group(1)
+                if key in remaining:
+                    body.append(f"{key} = {remaining.pop(key)}")
+                continue
+            body.append(line)
+        trailing = []
+        while body and not body[-1].strip():
+            trailing.insert(0, body.pop())
+        body.extend(f"{k} = {v}" for k, v in remaining.items())
+        body.extend(trailing)
+        lines[header_idx + 1:end] = body
+    new = "\n".join(lines) + ("\n" if lines else "")
+    if new == old:
+        return False
+    write_atomic(path, new, mode=0o600)
+    return True
+
+
+def _remove_jail_section(path: str, name: str) -> bool:
+    if not os.path.isfile(path):
+        return False
+    with open(path, encoding="utf-8") as fh:
+        old = fh.read()
+    out = []
+    skipping = False
+    changed = False
+    for line in old.splitlines():
+        m = _JAIL_HEADER_RE.match(line)
+        if m:
+            if m.group(1).strip() == name:
+                skipping = True
+                changed = True
+                continue
+            skipping = False
+        if not skipping:
+            out.append(line)
+    if not changed:
+        return False
+    write_atomic(path, "\n".join(out) + ("\n" if out else ""), mode=0o600)
+    return True
 
 
 def fail2ban_install() -> None:
-    if shell.service_active("fail2ban"):
-        return
-    shell.run(["apt-get", "install", "-y", "fail2ban"], timeout=60, check=False)
-    os.makedirs(os.path.dirname(_F2B_JAIL_LOCAL), exist_ok=True)
-    _append_if_missing(_F2B_JAIL_LOCAL, _F2B_CONFIG)
-    shell.run(["systemctl", "enable", "--now", "fail2ban"], check=False)
-    time.sleep(2)
+    active = shell.service_active("fail2ban")
+    if shutil.which("fail2ban-server") is None:
+        shell.run(["apt-get", "install", "-y", "fail2ban"], timeout=60, check=False)
+    changed = _ensure_jail_sections(_F2B_JAIL_LOCAL, _F2B_SECTIONS)
+    if not active:
+        shell.run(["systemctl", "enable", "--now", "fail2ban"], check=False)
+        time.sleep(2)
+    elif changed:
+        shell.run(["systemctl", "restart", "fail2ban"], check=False)
 
 
 def fail2ban_status(active: "bool | None" = None) -> dict:
@@ -103,19 +207,220 @@ def ufw_status() -> dict:
     return {"active": is_active, "installed": True, "rules": rules}
 
 
-def ufw_allow(port: int, proto: str = "tcp", comment: str = "") -> None:
+_UfwRule = namedtuple(
+    "_UfwRule", "num port proto comment action source family")
+_UfwAddition = namedtuple(
+    "_UfwAddition", "port proto comment raw action source family")
+_UFW_NUMBERED_RE = re.compile(r"^\s*\[\s*(\d+)\]\s+(.*)$")
+_UFW_PORT_SPEC_RE = re.compile(r"^(\d+)(?:/(\w+))?$")
+_UFW_ACTIONS = ("ALLOW", "DENY", "REJECT", "LIMIT")
+
+
+def _ufw_capture(args: list[str]) -> str:
+    r = shell.run(["ufw"] + args, capture=True, check=False)
+    if r is None:
+        return ""
+    return getattr(r, "stdout", None) or ""
+
+
+def _parse_ufw_numbered(text: str) -> list:
+    rules = []
+    for line in (text or "").splitlines():
+        m = _UFW_NUMBERED_RE.match(line)
+        if not m:
+            continue
+        rest = m.group(2)
+        comment = None
+        if "#" in rest:
+            rest, comment = rest.split("#", 1)
+            comment = comment.strip()
+        parts = rest.split()
+        if not parts:
+            continue
+        pm = _UFW_PORT_SPEC_RE.match(parts[0])
+        if not pm:
+            continue
+        idx = 1
+        family = "v4"
+        if idx < len(parts) and parts[idx] == "(v6)":
+            family = "v6"
+            idx += 1
+        action = ""
+        if idx < len(parts) and parts[idx].upper() in _UFW_ACTIONS:
+            action = parts[idx].upper()
+            idx += 1
+        direction = ""
+        if idx < len(parts) and parts[idx].upper() in ("IN", "OUT", "FWD"):
+            direction = parts[idx].upper()
+            idx += 1
+        if direction and direction != "IN":
+            action = f"{action} {direction}"
+        source_toks = parts[idx:]
+        if source_toks and source_toks[-1] == "(v6)":
+            family = "v6"
+            source_toks = source_toks[:-1]
+        source = " ".join(source_toks)
+        if source.lower() in ("", "any", "anywhere"):
+            source = "Anywhere" + (" (v6)" if family == "v6" else "")
+        rules.append(_UfwRule(
+            int(m.group(1)), int(pm.group(1)),
+            (pm.group(2) or "tcp").lower(), comment,
+            action, source, family,
+        ))
+    return rules
+
+
+def _parse_ufw_added(text: str) -> list:
+    rules = []
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line.startswith("ufw "):
+            continue
+        try:
+            parts = shlex.split(line)
+        except ValueError:
+            continue
+        if len(parts) < 3 or parts[1] == "delete":
+            continue
+        action = parts[1].upper()
+        if action not in _UFW_ACTIONS:
+            continue
+        source = "Anywhere"
+        family = "any"
+        for i, tok in enumerate(parts):
+            if tok == "from" and i + 1 < len(parts):
+                src = parts[i + 1]
+                if src.lower() in ("any", "anywhere", "0.0.0.0/0"):
+                    source = "Anywhere"
+                    family = "v4"
+                elif src == "::/0":
+                    source = "Anywhere (v6)"
+                    family = "v6"
+                else:
+                    source = src
+                    family = "v6" if ":" in src else "v4"
+                break
+        port = proto = None
+        for i, tok in enumerate(parts):
+            if tok == "port" and i + 1 < len(parts) and parts[i + 1].isdigit():
+                port = int(parts[i + 1])
+                if i + 3 < len(parts) and parts[i + 2] == "proto":
+                    proto = parts[i + 3]
+                break
+        if port is None:
+            for i, tok in enumerate(parts):
+                if tok.upper() in _UFW_ACTIONS:
+                    nxt = parts[i + 1] if i + 1 < len(parts) else ""
+                    pm = _UFW_PORT_SPEC_RE.match(nxt)
+                    if pm:
+                        port = int(pm.group(1))
+                        proto = pm.group(2)
+                    break
+        if port is None:
+            continue
+        comment = None
+        for i, tok in enumerate(parts):
+            if tok == "comment" and i + 1 < len(parts):
+                comment = " ".join(parts[i + 1:])
+                break
+        rules.append(_UfwAddition(
+            port, (proto or "tcp").lower(), comment, line,
+            action, source, family,
+        ))
+    return rules
+
+
+def _ufw_unrestricted_allow(action: str, source: str, family: str) -> bool:
+    return (action == "ALLOW"
+            and source.lower() in ("anywhere", "anywhere (v6)")
+            and family in ("v4", "any"))
+
+
+def _ufw_rule_state(port: int, proto: str) -> "tuple[bool, set[str]]":
+    numbered = [r for r in _parse_ufw_numbered(
+        _ufw_capture(["status", "numbered"]))
+        if r.port == port and r.proto == proto]
+    added = [a for a in _parse_ufw_added(_ufw_capture(["show", "added"]))
+             if a.port == port and a.proto == proto]
+    numbered_allow = any(
+        _ufw_unrestricted_allow(r.action, r.source, r.family)
+        for r in numbered)
+    added_allow = any(
+        _ufw_unrestricted_allow(a.action, a.source, a.family)
+        for a in added)
+    # status numbered — основной источник: v6-only или source-limited
+    # правило не означает, что unrestricted v4 allow уже есть.
+    exists = numbered_allow if numbered else added_allow
+    comments = {r.comment for r in numbered if r.comment}
+    comments |= {a.comment for a in added if a.comment}
+    return exists, comments
+
+
+def _ufw_add_rule(port: int, proto: str, comment: str = "") -> bool:
     if not ufw_installed():
         shell.run(["apt-get", "install", "-y", "ufw"], timeout=60, check=False)
+    exists, _ = _ufw_rule_state(port, proto)
+    if exists:
+        return False
     args = ["ufw", "allow", f"{port}/{proto}"]
     if comment:
         args += ["comment", comment]
-    shell.run(args, check=False)
+    return _run_ok(shell.run(args, check=False))
 
 
-def ufw_deny(port: int, proto: str = "tcp") -> None:
+def ufw_allow(port: int, proto: str = "tcp", comment: str = "") -> None:
+    _ufw_add_rule(port, proto, comment)
+
+
+def _ufw_add_owned_rule(port: int, proto: str = "tcp",
+                        comment: str = "") -> bool:
+    """Добавить правило; True только если оно реально добавлено нами."""
+    return _ufw_add_rule(port, proto, comment)
+
+
+def _ufw_delete_commented(port: int, proto: str, comment: str) -> None:
+    """Удалить только правила port/proto с указанным comment, перечитывая вывод."""
+    while True:
+        before = _ufw_capture(["status", "numbered"])
+        matches = [r for r in _parse_ufw_numbered(before)
+                   if r.port == port and r.proto == proto]
+        commented = [r for r in matches if r.comment is not None]
+        if commented:
+            target = [r for r in commented if r.comment == comment]
+            if not target:
+                return
+            victim = max(target, key=lambda r: r.num)
+            shell.run(["ufw", "--force", "delete", str(victim.num)],
+                      check=False)
+            if _ufw_capture(["status", "numbered"]) == before:
+                return
+            continue
+        # В некоторых версиях ufw comment не виден в numbered, а при
+        # неактивном ufw status numbered вообще пуст — используем show added.
+        added_before = _ufw_capture(["show", "added"])
+        added = [a for a in _parse_ufw_added(added_before)
+                 if a.port == port and a.proto == proto
+                 and a.comment == comment]
+        if not added:
+            return
+        parts = shlex.split(added[0].raw)
+        if len(parts) >= 3 and parts[0] == "ufw":
+            shell.run([parts[0], "delete"] + parts[1:], check=False)
+        else:
+            shell.run(["ufw", "delete", "allow", f"{port}/{proto}",
+                       "comment", comment], check=False)
+        if _ufw_capture(["show", "added"]) == added_before:
+            return
+
+
+def ufw_deny(port: int, proto: str = "tcp",
+             comment: "str | None" = None) -> None:
     if not ufw_installed():
         return
-    shell.run(["ufw", "delete", "allow", f"{port}/{proto}"], check=False)
+    if not comment:
+        shell.run(["ufw", "delete", "allow", f"{port}/{proto}"], check=False)
+        return
+    _ufw_delete_commented(port, proto, comment)
 
 
 # ── SSH port ───────────────────────────────────────────────────────
@@ -195,8 +500,7 @@ def _ensure_sshd_include() -> None:
     if re.search(r"(?im)^\s*Include\s+\S*sshd_config\.d", content):
         return
     new = "Include /etc/ssh/sshd_config.d/*.conf\n" + content
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(new)
+    write_atomic(path, new, mode=0o644)
 
 
 def _sshd_set(key: str, value: str) -> None:
@@ -218,8 +522,7 @@ def _sshd_set(key: str, value: str) -> None:
         out.append(line)
     if not found:
         out.append(f"{key} {value}")
-    with open(path, "w", encoding="utf-8") as f:
-        f.write("\n".join(out) + "\n")
+    write_atomic(path, "\n".join(out) + "\n", mode=0o644)
 
 
 def ssh_disable_password_auth() -> None:
@@ -239,12 +542,9 @@ def ssh_disable_password_auth() -> None:
             if os.path.isfile(dropin):
                 os.remove(dropin)
         else:
-            os.makedirs(os.path.dirname(dropin), exist_ok=True)
-            with open(dropin, "w", encoding="utf-8") as f:
-                f.write(old_dropin)
+            write_atomic(dropin, old_dropin, mode=0o644)
         if old_main is not None:
-            with open(main, "w", encoding="utf-8") as f:
-                f.write(old_main)
+            write_atomic(main, old_main, mode=0o644)
 
     try:
         _ensure_sshd_include()
@@ -260,9 +560,32 @@ def ssh_disable_password_auth() -> None:
         detail = ((getattr(v, "stderr", None) or getattr(v, "stdout", None)
                    or "").strip() or "sshd -t failed")
         raise RuntimeError(f"sshd -t failed: {detail}")
-    for svc in ("sshd", "ssh"):
-        if _run_ok(shell.run(["systemctl", "restart", svc], check=False)):
-            return
+
+    def _restart_ssh() -> "str | None":
+        for svc in ("sshd", "ssh"):
+            if _run_ok(shell.run(["systemctl", "restart", svc], check=False)):
+                return svc
+        return None
+
+    svc = _restart_ssh()
+    if svc is None:
+        _restore()
+        _restart_ssh()
+        raise RuntimeError(
+            "sshd: не удалось перезапустить сервис, конфиг восстановлен")
+    eff = shell.run(["sshd", "-T"], capture=True, check=False)
+    pw = None
+    if _run_ok(eff) and (eff.stdout or "").strip():
+        for line in eff.stdout.splitlines():
+            parts = line.strip().split(None, 1)
+            if len(parts) == 2 and parts[0].lower() == "passwordauthentication":
+                pw = parts[1].strip().lower()
+    if pw != "no":
+        _restore()
+        shell.run(["systemctl", "restart", svc], check=False)
+        raise RuntimeError(
+            "sshd -T: passwordauthentication не отключён, "
+            "drop-in восстановлен")
 
 
 def _ssh_parse_main() -> dict:
@@ -325,7 +648,12 @@ def change_ssh_port(new_port: int) -> None:
         raise RuntimeError(f"Port {new_port} already in use")
 
     path = _sshd_config_path()
-    ufw_allow(new_port, "tcp", "SSH")
+    new_exists, _ = _ufw_rule_state(new_port, "tcp")
+    _, old_comments = _ufw_rule_state(old_port, "tcp")
+    old_rule_owned = "SSH" in old_comments
+    added_rule = False
+    if not new_exists:
+        added_rule = _ufw_add_owned_rule(new_port, "tcp", "SSH")
 
     old_content = ""
     with open(path) as f:
@@ -340,8 +668,7 @@ def change_ssh_port(new_port: int) -> None:
         head = head.rstrip() + f"\nPort {new_port}\n"
     new_content = head + tail
 
-    with open(path, "w") as f:
-        f.write(new_content)
+    write_atomic(path, new_content, mode=0o644)
 
     # ponytail: ssh.socket (Ubuntu 22.10+/Debian 12+) игнорирует Port в sshd_config
     socket_was_active = shell.service_active("ssh.socket")
@@ -351,10 +678,13 @@ def change_ssh_port(new_port: int) -> None:
 
     # валидация конфига перед рестартом
     v = shell.run(["sshd", "-t"], capture=True, check=False)
+    def _remove_added_rule() -> None:
+        if added_rule:
+            ufw_deny(new_port, "tcp", "SSH")
+
     if not _run_ok(v):
-        with open(path, "w") as f:
-            f.write(old_content)
-        ufw_deny(new_port, "tcp")
+        write_atomic(path, old_content, mode=0o644)
+        _remove_added_rule()
         if socket_was_active:
             shell.run(["systemctl", "enable", "--now", "ssh.socket"], check=False)
             shell.run(["systemctl", "daemon-reload"], check=False)
@@ -362,11 +692,11 @@ def change_ssh_port(new_port: int) -> None:
                    or "").strip() or "sshd -t failed")
         raise RuntimeError(f"sshd -t failed: {detail}")
 
-    def _rollback(svc: str) -> None:
-        with open(path, "w") as f:
-            f.write(old_content)
-        shell.run(["systemctl", "restart", svc], check=False)
-        ufw_deny(new_port, "tcp")
+    def _rollback(svc: "str | None" = None) -> None:
+        write_atomic(path, old_content, mode=0o644)
+        if svc:
+            shell.run(["systemctl", "restart", svc], check=False)
+        _remove_added_rule()
         if socket_was_active:
             shell.run(["systemctl", "enable", "--now", "ssh.socket"], check=False)
             shell.run(["systemctl", "daemon-reload"], check=False)
@@ -384,8 +714,9 @@ def change_ssh_port(new_port: int) -> None:
                         if ln.lower().startswith("port "):
                             eff_ports.add(ln.split()[1])
                 if str(new_port) in eff_ports and str(old_port) not in eff_ports:
-                    # старый порт больше не нужен
-                    ufw_deny(old_port, "tcp")
+                    # старый порт больше не нужен; чужое правило не трогаем
+                    if old_rule_owned:
+                        ufw_deny(old_port, "tcp", "SSH")
                     return
                 _rollback(svc)
                 raise RuntimeError(
@@ -394,6 +725,7 @@ def change_ssh_port(new_port: int) -> None:
             raise RuntimeError(
                 f"SSHd failed to start on {new_port}, rolled back to {old_port}")
 
+    _rollback()
     raise RuntimeError("No sshd/ssh service found")
 
 
@@ -432,34 +764,33 @@ def webjail_enable() -> None:
     import glob as _glob
     if not shell.service_active("fail2ban"):
         fail2ban_install()
-    if not _glob.glob("/var/log/nginx/access.log*"):
-        raise RuntimeError("nginx access log не найден — WebJail не запустится")
-    os.makedirs(os.path.dirname(_WEBJAIL_FILTER), exist_ok=True)
-    with open(_WEBJAIL_FILTER, "w") as f:
-        f.write(_WEBJAIL_FILTER_CONF)
-    # добавить секцию в jail.local
-    jail_section = "\n[nginx-probe]\nenabled = true\nport = http,https\nfilter = nginx-probe\nlogpath = /var/log/nginx/access.log\nmaxretry = 10\nfindtime = 600\nbantime = 3600\n"
-    _append_if_missing(_F2B_JAIL_LOCAL, jail_section)
-    shell.run(["systemctl", "restart", "fail2ban"], check=False)
+    if not shell.service_active("fail2ban"):
+        raise RuntimeError("fail2ban не запущен — WebJail не запустится")
+    logpath = "/var/log/nginx/access.log"
+    if not _glob.glob(logpath + "*"):
+        # nginx мог ещё не успеть открыть лог сразу после старта
+        if os.path.isdir(os.path.dirname(logpath)):
+            try:
+                open(logpath, "a").close()
+            except OSError:
+                pass
+        if not _glob.glob(logpath + "*"):
+            raise RuntimeError("nginx access log не найден — WebJail не запустится")
+    write_atomic(_WEBJAIL_FILTER, _WEBJAIL_FILTER_CONF, mode=0o644)
+    sections = {**_F2B_SECTIONS, **_WEBJAIL_SECTIONS}
+    if _ensure_jail_sections(_F2B_JAIL_LOCAL, sections):
+        shell.run(["systemctl", "restart", "fail2ban"], check=False)
 
 
 def webjail_disable() -> None:
     """Отключить nginx-probe jail."""
-    if os.path.isfile(_F2B_JAIL_LOCAL):
-        with open(_F2B_JAIL_LOCAL) as f:
-            lines = f.readlines()
-        with open(_F2B_JAIL_LOCAL, "w") as f:
-            skip = False
-            for line in lines:
-                if line.strip() == "[nginx-probe]":
-                    skip = True
-                elif skip and line.startswith("["):
-                    skip = False
-                elif not skip:
-                    f.write(line)
+    section_removed = _remove_jail_section(_F2B_JAIL_LOCAL, "nginx-probe")
+    filter_removed = False
     if os.path.isfile(_WEBJAIL_FILTER):
         os.remove(_WEBJAIL_FILTER)
-    shell.run(["systemctl", "restart", "fail2ban"], check=False)
+        filter_removed = True
+    if section_removed or filter_removed:
+        shell.run(["systemctl", "restart", "fail2ban"], check=False)
 
 
 def webjail_status(active: "bool | None" = None) -> dict:
@@ -562,12 +893,10 @@ def cpu_guard_enable() -> None:
     shell.run(["systemctl", "set-property", "user.slice", "CPUWeight=20"], check=False)
     for svc_name in _cpu_guard_units():
         drop_in = f"/etc/systemd/system/{svc_name}.service.d"
-        os.makedirs(drop_in, exist_ok=True)
-        with open(os.path.join(drop_in, "cpuguard.conf"), "w") as f:
-            f.write("[Service]\nCPUWeight=200\nNice=-10\n")
-    os.makedirs("/etc/systemd/system/user.slice.d", exist_ok=True)
-    with open("/etc/systemd/system/user.slice.d/cpuguard.conf", "w") as f:
-        f.write("[Slice]\nCPUWeight=20\n")
+        write_atomic(os.path.join(drop_in, "cpuguard.conf"),
+                     "[Service]\nCPUWeight=200\nNice=-10\n", mode=0o644)
+    write_atomic("/etc/systemd/system/user.slice.d/cpuguard.conf",
+                 "[Slice]\nCPUWeight=20\n", mode=0o644)
     shell.run(["systemctl", "daemon-reload"], check=False)
 
 

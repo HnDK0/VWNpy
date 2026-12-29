@@ -19,12 +19,31 @@ def read_cfg(path: str) -> "dict | None":
     return data if isinstance(data, dict) else None
 
 
-def _paths() -> list[str]:
+def _active_paths() -> list[str]:
+    """Существующие активные Xray-JSON (без .disabled); под mihomo — runtime."""
+    if config.core_name() == "mihomo":
+        from vwn.core import tunnel_state
+        return [tunnel_state.runtime_path()]
     paths = [os.path.join(config.XRAY_DIR, p)
              for p in config.XRAY_CONFIG_FILES]
+    return [p for p in paths if os.path.isfile(p)]
+
+
+def _paths() -> list[str]:
     # Под mihomo (включая смешанные установки со старыми Xray-JSON) и при
     # отсутствии Xray-JSON модули пишут в runtime-проекцию.
-    if config.core_name() == "mihomo" or not any(os.path.isfile(p) for p in paths):
+    if config.core_name() == "mihomo":
+        from vwn.core import tunnel_state
+        return [tunnel_state.runtime_path()]
+    paths: list[str] = []
+    for name in config.XRAY_CONFIG_FILES:
+        active = os.path.join(config.XRAY_DIR, name)
+        disabled = active + ".disabled"
+        if os.path.isfile(active):
+            paths.append(active)
+        if os.path.isfile(disabled):
+            paths.append(disabled)
+    if not paths:
         from vwn.core import tunnel_state
         return [tunnel_state.runtime_path()]
     return paths

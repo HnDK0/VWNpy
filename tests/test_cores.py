@@ -2,6 +2,7 @@ import gzip
 import hashlib
 import json
 import os
+import stat
 
 import pytest
 
@@ -305,15 +306,12 @@ def test_mihomo_install_backups_real_version_and_rollback(tmp_path, monkeypatch)
     assert config.vwn_conf_get("MIHOMO_VERSION") == "v1.19.30"
 
 
-def test_mihomo_refresh_validates_single_yaml_and_batches_restart(monkeypatch):
+def test_mihomo_refresh_validates_single_yaml_and_batches_restart(tmp_path, monkeypatch):
     calls = []
     validated = []
     monkeypatch.setattr(mihomo_mod.users_mod, "list_users", lambda: [])
     monkeypatch.setattr(mihomo_mod, "_params_from_conf", lambda users: _params())
-    monkeypatch.setattr(mihomo_mod, "_render_all",
-                        lambda p, u: {"reality": "r.yaml", "grpc": "g.yaml",
-                                      "xhttp": "x.yaml", "ws": "w.yaml"})
-    monkeypatch.setattr(mihomo_mod, "_render_nginx", lambda p: None)
+    monkeypatch.setattr(mihomo_mod, "_render_nginx", lambda p: calls.append("nginx"))
     monkeypatch.setattr(mihomo_mod.MihomoBackend, "validate",
                         lambda self, path: validated.append(path))
     monkeypatch.setattr(mihomo_mod.shell, "service_active",
@@ -323,8 +321,160 @@ def test_mihomo_refresh_validates_single_yaml_and_batches_restart(monkeypatch):
 
     mihomo_mod.MihomoBackend().refresh(restart=True)
 
-    assert validated == ["r.yaml"]
+    # Валидируются все 4 staging-файла до замены рабочих YAML.
+    assert len(validated) == 4
+    for path in validated:
+        assert path.endswith(".tmp")
+    for key in ("reality", "grpc", "xhttp", "ws"):
+        final = tmp_path / "mihomo" / key / f"{key}.yaml"
+        assert final.is_file()
+        assert not (final.parent / f".{key}.yaml.tmp").exists()
     assert ["systemctl", "restart", "mihomo-reality", "mihomo-xhttp"] in calls
+
+
+def test_mihomo_refresh_restart_false_renders_without_reload_or_restart(tmp_path, monkeypatch):
+    rendered = []
+    calls = []
+    monkeypatch.setattr(mihomo_mod.users_mod, "list_users", lambda: [])
+    monkeypatch.setattr(mihomo_mod, "_params_from_conf", lambda users: _params())
+    monkeypatch.setattr(mihomo_mod, "_render_nginx", lambda p: rendered.append(p))
+    monkeypatch.setattr(mihomo_mod.MihomoBackend, "validate", lambda self, path: None)
+    monkeypatch.setattr(mihomo_mod.shell, "run",
+                        lambda cmd, *a, **k: calls.append(list(cmd)))
+
+    mihomo_mod.MihomoBackend().refresh(restart=False)
+
+    assert len(rendered) == 1
+    assert calls == []
+    for key in ("reality", "grpc", "xhttp", "ws"):
+        assert (tmp_path / "mihomo" / key / f"{key}.yaml").is_file()
+
+
+def test_mihomo_refresh_validation_failure_keeps_old_yamls(tmp_path, monkeypatch):
+    old = {}
+    for key in ("reality", "grpc", "xhttp", "ws"):
+        path = tmp_path / "mihomo" / key / f"{key}.yaml"
+        path.parent.mkdir(parents=True)
+        content = f"old: {key}\n".encode("utf-8")
+        path.write_bytes(content)
+        old[path] = content
+    calls = []
+    attempts = {"n": 0}
+
+    def bad_validate(self, path):
+        attempts["n"] += 1
+        if attempts["n"] == 3:
+            raise RuntimeError("bad yaml")
+
+    monkeypatch.setattr(mihomo_mod.users_mod, "list_users", lambda: [])
+    monkeypatch.setattr(mihomo_mod, "_params_from_conf", lambda users: _params())
+    monkeypatch.setattr(mihomo_mod, "_render_nginx", lambda p: calls.append("nginx"))
+    monkeypatch.setattr(mihomo_mod.MihomoBackend, "validate", bad_validate)
+    monkeypatch.setattr(mihomo_mod.shell, "service_active", lambda svc: True)
+    monkeypatch.setattr(mihomo_mod.shell, "run",
+                        lambda cmd, *a, **k: calls.append(list(cmd)))
+
+    with pytest.raises(RuntimeError, match="bad yaml"):
+        mihomo_mod.MihomoBackend().refresh(restart=True)
+
+    for path, content in old.items():
+        assert path.read_bytes() == content
+        assert not (path.parent / f".{path.name}.tmp").exists()
+    assert calls == []
+
+
+def test_mihomo_refresh_partial_replace_restores_old_yamls(tmp_path, monkeypatch):
+    old = {}
+    for key in ("reality", "grpc", "xhttp", "ws"):
+        path = tmp_path / "mihomo" / key / f"{key}.yaml"
+        path.parent.mkdir(parents=True)
+        content = f"old: {key}\n".encode("utf-8")
+        path.write_bytes(content)
+        old[path] = content
+
+    real_replace = os.replace
+    replaced = {"n": 0}
+
+    def flaky_replace(src, dst):
+        if str(dst).endswith(".yaml"):
+            replaced["n"] += 1
+            if replaced["n"] == 2:
+                raise OSError("disk full")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(mihomo_mod.users_mod, "list_users", lambda: [])
+    monkeypatch.setattr(mihomo_mod, "_params_from_conf", lambda users: _params())
+    monkeypatch.setattr(mihomo_mod, "_render_nginx", lambda p: None)
+    monkeypatch.setattr(mihomo_mod.MihomoBackend, "validate", lambda self, path: None)
+    monkeypatch.setattr(mihomo_mod.shell, "run", lambda cmd, *a, **k: None)
+    monkeypatch.setattr(mihomo_mod.os, "replace", flaky_replace)
+
+    with pytest.raises(OSError, match="disk full"):
+        mihomo_mod.MihomoBackend().refresh(restart=False)
+
+    for path, content in old.items():
+        assert path.read_bytes() == content
+        assert not (path.parent / f".{path.name}.tmp").exists()
+
+
+def test_mihomo_provision_ignores_old_xray_json_and_sets_marker(tmp_path, monkeypatch):
+    xdir = tmp_path / "xray"
+    xdir.mkdir()
+    (xdir / "grpc.json").write_text(json.dumps({
+        "inbounds": [{"protocol": "socks", "tag": "socks-warp",
+                      "listen": "127.0.0.1", "port": 10808}],
+        "outbounds": [], "routing": {"rules": []},
+    }), encoding="utf-8")
+    monkeypatch.setattr(config, "SYSTEMD_DIR", str(tmp_path / "systemd"))
+    validated = []
+    monkeypatch.setattr(mihomo_mod, "_render_nginx", lambda p: None)
+    monkeypatch.setattr(mihomo_mod.MihomoBackend, "validate",
+                        lambda self, path: validated.append(path))
+
+    mihomo_mod.MihomoBackend().provision(_params())
+
+    state = json.loads(config.vwn_conf_get("TUNNELS_STATE"))
+    assert state["listeners"] == []
+    assert len(validated) == 4
+    for key in ("reality", "grpc", "xhttp", "ws"):
+        text = (tmp_path / "mihomo" / key / f"{key}.yaml").read_text(encoding="utf-8")
+        assert "socks-warp" not in text
+
+
+def test_legacy_mihomo_refresh_migrates_listeners_once(tmp_path, monkeypatch):
+    from vwn.core import tunnel_state
+
+    monkeypatch.setattr(config, "core_name", lambda: "mihomo")
+    xdir = tmp_path / "xray"
+    xdir.mkdir()
+    (xdir / "grpc.json").write_text(json.dumps({
+        "inbounds": [{"protocol": "socks", "tag": "socks-warp",
+                      "listen": "127.0.0.1", "port": 10808}],
+    }), encoding="utf-8")
+    config.vwn_conf_set("TUNNELS_STATE", json.dumps(
+        {"outbounds": [], "routing": {"rules": []}}))
+
+    monkeypatch.setattr(mihomo_mod.users_mod, "list_users", lambda: [])
+    monkeypatch.setattr(mihomo_mod, "_params_from_conf", lambda users: _params())
+    monkeypatch.setattr(mihomo_mod, "_render_nginx", lambda p: None)
+    monkeypatch.setattr(mihomo_mod.MihomoBackend, "validate", lambda self, path: None)
+
+    mihomo_mod.MihomoBackend().refresh(restart=False)
+
+    assert tunnel_state.load()["listeners"] == [{
+        "tag": "socks-warp", "protocol": "socks",
+        "listen": "127.0.0.1", "port": 10808,
+    }]
+    rendered = "".join(
+        (tmp_path / "mihomo" / key / f"{key}.yaml").read_text(encoding="utf-8")
+        for key in ("reality", "grpc", "xhttp", "ws"))
+    assert rendered.count("socks-warp") == 1
+    # Маркер блокирует повторную миграцию, даже если позже появился Xray-JSON.
+    (xdir / "ws.json").write_text(json.dumps({
+        "inbounds": [{"protocol": "socks", "tag": "socks-warp",
+                      "listen": "127.0.0.1", "port": 10809}],
+    }), encoding="utf-8")
+    assert tunnel_state.migrate_listeners_from_xray() is False
 
 
 def test_mihomo_enable_protocol_releases_443_before_start(monkeypatch):
@@ -335,6 +485,7 @@ def test_mihomo_enable_protocol_releases_443_before_start(monkeypatch):
     monkeypatch.setattr(mihomo_mod.shell, "run",
                         lambda cmd, *a, **k: events.append(tuple(cmd)) or None)
     monkeypatch.setattr(mihomo_mod.shell, "service_active", lambda svc: True)
+    monkeypatch.setattr(mihomo_mod, "_service_enabled", lambda svc: False)
 
     mihomo_mod.MihomoBackend().enable_protocol("reality")
 
@@ -357,6 +508,142 @@ def test_mihomo_enable_protocol_raises_when_service_inactive(monkeypatch):
 
     with pytest.raises(RuntimeError, match="mihomo-reality"):
         mihomo_mod.MihomoBackend().enable_protocol("reality")
+
+
+def test_mihomo_install_fresh_does_not_call_latest(tmp_path, monkeypatch):
+    from vwn.cores import versions
+
+    installed = []
+    monkeypatch.setattr(versions, "latest_version",
+                        lambda: (_ for _ in ()).throw(
+                            AssertionError("latest called")))
+    monkeypatch.setattr(versions, "install_mihomo",
+                        lambda v: installed.append(v) or "v")
+    monkeypatch.setattr(mihomo_mod.shell, "run", lambda *a, **k: None)
+    monkeypatch.setattr("vwn.core.system._install_geo_databases", lambda: None)
+
+    mihomo_mod.MihomoBackend().install()
+    mihomo_mod.MihomoBackend().install("v1.2.3")
+
+    assert installed == [None, "v1.2.3"]
+
+
+def test_mihomo_install_latest_resolves_and_wraps_network_error(monkeypatch):
+    from vwn.cores import versions
+
+    installed = []
+    monkeypatch.setattr(versions, "latest_version", lambda: "v9.9.9")
+    monkeypatch.setattr(versions, "install_mihomo",
+                        lambda v: installed.append(v) or v)
+    monkeypatch.setattr(mihomo_mod.shell, "run", lambda *a, **k: None)
+    monkeypatch.setattr("vwn.core.system._install_geo_databases", lambda: None)
+
+    mihomo_mod.MihomoBackend().install(latest=True)
+    assert installed == ["v9.9.9"]
+
+    def fail():
+        raise OSError("network down")
+
+    monkeypatch.setattr(versions, "latest_version", fail)
+    with pytest.raises(RuntimeError, match="network down"):
+        mihomo_mod.MihomoBackend().install(latest=True)
+
+
+def test_cli_core_update_mihomo_latest_and_single_restart(monkeypatch):
+    from click.testing import CliRunner
+    from vwn import cli as vcli
+
+    class Backend:
+        name = "mihomo"
+
+        def __init__(self):
+            self.installs = []
+            self.restarts = 0
+
+        def install(self, version=None, latest=False):
+            self.installs.append((version, latest))
+
+        def restart_services(self):
+            self.restarts += 1
+
+    backend = Backend()
+    monkeypatch.setattr(registry, "get_core", lambda *a, **k: backend)
+
+    r = CliRunner().invoke(vcli.cli, ["core", "update"])
+    assert r.exit_code == 0, r.output
+    assert backend.installs == [(None, True)]
+    assert backend.restarts == 1
+
+    r = CliRunner().invoke(vcli.cli, ["core", "update", "--version", "v1.2.3"])
+    assert r.exit_code == 0, r.output
+    assert backend.installs[-1] == ("v1.2.3", False)
+    assert backend.restarts == 2
+
+
+def test_cli_core_update_latest_network_error_is_click_exception(monkeypatch):
+    from click.testing import CliRunner
+    from vwn import cli as vcli
+    from vwn.cores import versions
+
+    monkeypatch.setattr(registry, "get_core",
+                        lambda *a, **k: mihomo_mod.MihomoBackend())
+    monkeypatch.setattr(versions, "latest_version",
+                        lambda: (_ for _ in ()).throw(OSError("network down")))
+
+    r = CliRunner().invoke(vcli.cli, ["core", "update"])
+    assert r.exit_code != 0
+    assert "network down" in r.output
+
+
+def test_mihomo_provision_rejects_empty_decryption():
+    from dataclasses import replace
+
+    params = replace(_params(), decryption="", vless_encryption=True)
+    with pytest.raises(RuntimeError, match="decryption"):
+        mihomo_mod.MihomoBackend().provision(params)
+
+
+def test_mihomo_install_latest_existing_bin_saves_prev(tmp_path, monkeypatch):
+    from vwn.cores import versions
+
+    dest = tmp_path / "bin" / "mihomo"
+    dest.parent.mkdir(parents=True)
+    dest.write_text("#!/bin/sh\necho 'Mihomo Meta v1.19.30 linux arm64'\n",
+                    encoding="utf-8")
+    dest.chmod(0o755)
+    payload = gzip.compress(b"new")
+    digest = hashlib.sha256(payload).hexdigest()
+    name = versions.asset_name("v1.19.33")
+    monkeypatch.setattr(versions, "_release", lambda v: {
+        "tag_name": v,
+        "assets": [{"name": name, "digest": "sha256:" + digest,
+                    "browser_download_url": "https://example.invalid/mihomo.gz"}],
+    })
+
+    class Resp:
+        def __init__(self, data):
+            self._data = data
+
+        def read(self):
+            return self._data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(versions, "urlopen",
+                        lambda req, timeout=30: Resp(payload))
+    monkeypatch.setattr(versions, "latest_version", lambda: "v1.19.33")
+    monkeypatch.setattr(mihomo_mod.shell, "run", lambda *a, **k: None)
+    monkeypatch.setattr("vwn.core.system._install_geo_databases", lambda: None)
+    monkeypatch.setattr(config, "MIHOMO_BIN", str(dest))
+
+    mihomo_mod.MihomoBackend().install(latest=True)
+
+    assert config.vwn_conf_get("MIHOMO_VERSION") == "v1.19.33"
+    assert dest.read_bytes() == b"new"
 
 
 def test_xray_backend_protocol_methods(monkeypatch):
@@ -382,3 +669,578 @@ def test_xray_backend_protocol_methods(monkeypatch):
     import pytest
     with pytest.raises(ValueError):
         b.enable_protocol("bogus")
+
+
+# ── Task 1.6c: один рестарт под mihomo ─────────────────────────────
+
+def test_cli_rebuild_mihomo_does_not_restart_core_twice(monkeypatch):
+    import subprocess
+    from click.testing import CliRunner
+    from vwn import cli as vcli
+    from vwn.cores import registry
+
+    calls = []
+
+    class Backend:
+        name = "mihomo"
+
+        def rebuild(self, refresh_ip=False):
+            calls.append(("rebuild", refresh_ip))
+
+    monkeypatch.setattr(registry, "get_core", lambda *a, **k: Backend())
+    monkeypatch.setattr(
+        registry, "active_services",
+        lambda b: (_ for _ in ()).throw(AssertionError("active_services")))
+    monkeypatch.setattr(
+        subprocess, "run",
+        lambda cmd, *a, **k: calls.append(("cmd", tuple(cmd))))
+    from vwn.core import config
+
+    monkeypatch.setattr(config, "NGINX_SERVICE", "nginx")
+
+    r = CliRunner().invoke(vcli.cli, ["rebuild"])
+    assert r.exit_code == 0, r.output
+    assert ("rebuild", True) in calls
+    cmds = [c[1] for c in calls if c[0] == "cmd"]
+    assert ("nginx", "-t") in cmds
+    assert ("systemctl", "reload", "nginx") in cmds
+    assert not any(c[:2] == ("systemctl", "restart") for c in cmds)
+    assert not any("mihomo-" in " ".join(c) for c in cmds)
+
+
+def test_cli_rebuild_xray_still_restarts_active_services(monkeypatch):
+    import subprocess
+    from click.testing import CliRunner
+    from vwn import cli as vcli
+    from vwn.cores import registry
+    from vwn.core import config
+
+    calls = []
+
+    class Backend:
+        name = "xray"
+
+        def rebuild(self, refresh_ip=False):
+            calls.append(("rebuild", refresh_ip))
+
+    monkeypatch.setattr(registry, "get_core", lambda *a, **k: Backend())
+    monkeypatch.setattr(registry, "active_services",
+                        lambda b: ("xray-reality",))
+    monkeypatch.setattr(
+        subprocess, "run",
+        lambda cmd, *a, **k: calls.append(("cmd", tuple(cmd))))
+    monkeypatch.setattr(config, "NGINX_SERVICE", "nginx")
+
+    r = CliRunner().invoke(vcli.cli, ["rebuild"])
+    assert r.exit_code == 0, r.output
+    cmds = [c[1] for c in calls if c[0] == "cmd"]
+    assert ("systemctl", "restart", "xray-reality") in cmds
+    assert ("systemctl", "restart", "nginx") in cmds
+
+
+def test_vless_encryption_single_restart_under_mihomo(monkeypatch):
+    from vwn.core import config
+    from vwn.cores import refresh, registry
+    from vwn.modules import xray
+
+    xdir = config.XRAY_DIR
+    import os
+    os.makedirs(xdir, exist_ok=True)
+    events = []
+
+    class Backend:
+        def __init__(self, name):
+            self.name = name
+            self.rebuilds = 0
+
+        def rebuild(self, refresh_ip=False):
+            self.rebuilds += 1
+
+    monkeypatch.setattr(xray, "resolve_vless_policy", lambda **k: "dec")
+    monkeypatch.setattr(refresh, "restart_active_services",
+                        lambda: events.append("restart"))
+
+    mihomo = Backend("mihomo")
+    monkeypatch.setattr(registry, "get_core", lambda: mihomo)
+    xray.enable_vless_encryption()
+    assert mihomo.rebuilds == 1
+    assert events == []
+
+    xray_backend = Backend("xray")
+    monkeypatch.setattr(registry, "get_core", lambda: xray_backend)
+    events.clear()
+    xray.disable_vless_encryption()
+    assert xray_backend.rebuilds == 1
+    assert events == ["restart"]
+
+
+# ── Tasks 2.2/2.3: mihomo пути и DOMAIN ────────────────────────────
+
+@pytest.mark.parametrize("bad", ["/", "/sub/x", "/a//b", "/a b", "/ws"])
+def test_mihomo_provision_rejects_bad_public_path(monkeypatch, tmp_path, bad):
+    monkeypatch.setattr(config, "XRAY_DIR", str(tmp_path / "xray"))
+    monkeypatch.setattr(config, "MIHOMO_DIR", str(tmp_path / "mihomo"))
+    monkeypatch.setattr(config, "SYSTEMD_DIR", str(tmp_path / "systemd"))
+    params = ProvisionParams(**{**_params().__dict__, "xhttp_path": bad})
+    with pytest.raises(ValueError):
+        mihomo_mod.MihomoBackend().provision(params)
+
+
+def test_mihomo_render_nginx_legacy_invalid_paths_fallback(tmp_path, monkeypatch):
+    from vwn.modules import sub as sub_mod
+    captured = {}
+    monkeypatch.setattr(config, "NGINX_LOOPBACK_CONF", str(tmp_path / "nginx.conf"))
+    monkeypatch.setattr(sub_mod, "get_disabled_protocols", lambda: set())
+    monkeypatch.setattr("vwn.core.system._write_nginx_main_conf", lambda: None)
+    monkeypatch.setattr(
+        "vwn.modules.xray.write_nginx_loopback_config",
+        lambda tpl, out, **kw: captured.update(kw),
+    )
+    params = ProvisionParams(**{**_params().__dict__,
+                                "xhttp_path": "/", "ws_path": "/",
+                                "reality_xhttp_path": "/"})
+    mihomo_mod._render_nginx(params)
+    assert captured["XHTTP_PATH"] == "/xhttp"
+    assert captured["WS_PATH"] == "/ws"
+
+
+def test_mihomo_params_from_conf_legacy_invalid_domain_falls_back(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "XRAY_DIR", str(tmp_path / "xray"))
+    monkeypatch.setattr(config, "MIHOMO_DIR", str(tmp_path / "mihomo"))
+    for key, value in (
+        ("DOMAIN", "bad domain\n"),
+        ("STUB_URL", "https://example.com/"),
+        ("UUID", "u-1"),
+        ("GRPC_SERVICE", "svc"),
+        ("XHTTP_PATH", "/xhttp"),
+        ("SHORT_ID", "abcd"),
+    ):
+        config.vwn_conf_set(key, value)
+    monkeypatch.setattr(keystore, "reality_private_key", lambda: "priv")
+    monkeypatch.setattr(keystore, "vless_decryption", lambda: "none")
+    params = mihomo_mod._params_from_conf([])
+    assert params.domain == "example.com"
+    assert config.vwn_conf_get("DOMAIN") == "example.com"
+
+
+def test_xray_and_mihomo_units_have_mode_0644(tmp_path, monkeypatch):
+    from vwn.modules import xray
+
+    monkeypatch.setattr(config, "SYSTEMD_DIR", str(tmp_path / "systemd"))
+    monkeypatch.setattr(config, "MIHOMO_DIR", str(tmp_path / "mihomo"))
+    m_units = mihomo_mod.MihomoBackend().write_units(include_ws=True)
+    x_units = xray.write_xray_units(
+        units_dir=str(tmp_path / "systemd"),
+        xray_bin="/usr/local/bin/xray",
+        config_dir=str(tmp_path / "xray"),
+        include_ws=True, disabled=set())
+    assert m_units and x_units
+    for p in m_units + x_units:
+        assert stat.S_IMODE(os.stat(p).st_mode) == 0o644, p
+
+
+def test_write_nginx_loopback_config_and_restore_modes(tmp_path, monkeypatch):
+    from vwn.core import system
+    from vwn.modules import xray
+
+    tpl = tmp_path / "tpl.conf"
+    tpl.write_text("server { listen __NGINX_LOOPBACK_PORT__; "
+                   "server_name __DOMAIN__; }\n", encoding="utf-8")
+    out = tmp_path / "xray.conf"
+    monkeypatch.setattr(system, "local_resolver_active", lambda: False)
+    xray.write_nginx_loopback_config(
+        str(tpl), str(out), NGINX_LOOPBACK_PORT="8443", DOMAIN="example.com")
+    assert stat.S_IMODE(out.stat().st_mode) == 0o644
+    assert "8443" in out.read_text(encoding="utf-8")
+
+    monkeypatch.setattr(config, "NGINX_LOOPBACK_CONF", str(out))
+    monkeypatch.setattr(xray.shell, "run", lambda *a, **k: None)
+    xray._restore_nginx_conf("restored-conf")
+    assert out.read_text(encoding="utf-8") == "restored-conf"
+    assert stat.S_IMODE(out.stat().st_mode) == 0o644
+
+    def fail_replace(src, dst):
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as m:
+        m.setattr(xray.os, "replace", fail_replace)
+        xray._restore_nginx_conf("should-not-appear")
+    assert out.read_text(encoding="utf-8") == "restored-conf"
+
+
+def test_switch_guard_unit_and_restore_nginx_modes(tmp_path, monkeypatch):
+    from vwn.cores import switch
+
+    monkeypatch.setattr(config, "SYSTEMD_DIR", str(tmp_path / "systemd"))
+    monkeypatch.setattr(switch.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(switch.shell, "run", lambda *a, **k: None)
+    switch.ensure_guard_unit()
+    unit = tmp_path / "systemd" / "vwn-core-guard.service"
+    assert unit.is_file()
+    assert stat.S_IMODE(unit.stat().st_mode) == 0o644
+
+    nginx_conf = tmp_path / "xray.conf"
+    nginx_conf.write_text("old", encoding="utf-8")
+    monkeypatch.setattr(config, "NGINX_LOOPBACK_CONF", str(nginx_conf))
+    switch._restore_nginx_conf("restored-nginx")
+    assert nginx_conf.read_text(encoding="utf-8") == "restored-nginx"
+    assert stat.S_IMODE(nginx_conf.stat().st_mode) == 0o644
+
+    def fail_replace(src, dst):
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as m:
+        m.setattr(switch.os, "replace", fail_replace)
+        switch._restore_nginx_conf("broken")
+    assert nginx_conf.read_text(encoding="utf-8") == "restored-nginx"
+
+
+# ── Task 3.9: core rollback/update, vwn update ─────────────────────
+
+def test_cli_core_rollback_xray_stops_services_atomically_and_restarts(
+        tmp_path, monkeypatch):
+    import shutil as shutil_mod
+    import subprocess
+    from click.testing import CliRunner
+    from vwn import cli as vcli
+    from vwn.core import shell
+
+    binary = tmp_path / "xray"
+    old = tmp_path / "xray.old"
+    binary.write_text("new-binary", encoding="utf-8")
+    old.write_text("old-binary", encoding="utf-8")
+    monkeypatch.setattr(config, "XRAY_DIR", str(tmp_path))
+
+    class Backend:
+        name = "xray"
+        bin = str(binary)
+
+    monkeypatch.setattr(registry, "get_core", lambda *a, **k: Backend())
+    monkeypatch.setattr(registry, "active_services", lambda *a, **k: (
+        "xray-reality", "xray-grpc"))
+    monkeypatch.setattr(shell, "service_active",
+                        lambda svc: svc == "xray-reality")
+    events = []
+    at_stop = []
+
+    def fake_run(cmd, *a, **kw):
+        events.append(list(cmd))
+        if list(cmd[:2]) == ["systemctl", "stop"]:
+            at_stop.append(binary.read_text(encoding="utf-8"))
+
+        class R:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+        return R()
+
+    monkeypatch.setattr(shell, "run", fake_run)
+    monkeypatch.setattr(shutil_mod, "copy2",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            AssertionError("copy2 used")))
+
+    class VR:
+        stdout = "Xray 26.10.31 (Xray, Penetrates Everything.)"
+        stderr = ""
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: VR())
+
+    r = CliRunner().invoke(vcli.cli, ["core", "rollback"])
+    assert r.exit_code == 0, r.output
+    assert at_stop == ["new-binary"]
+    assert binary.read_text(encoding="utf-8") == "old-binary"
+    assert stat.S_IMODE(binary.stat().st_mode) == 0o755
+    assert config.vwn_conf_get("XRAY_VERSION") == "26.10.31"
+    assert ["systemctl", "stop", "xray-reality"] in events
+    assert ["systemctl", "start", "xray-reality"] in events
+    assert ["systemctl", "stop", "xray-grpc"] not in events
+    assert ["systemctl", "start", "xray-grpc"] not in events
+
+
+def test_cli_core_rollback_mihomo_atomic_and_restarts(tmp_path, monkeypatch):
+    import shutil as shutil_mod
+    from click.testing import CliRunner
+    from vwn import cli as vcli
+    from vwn.core import shell
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    binary = bin_dir / "mihomo"
+    binary.write_text("new-mihomo", encoding="utf-8")
+    prev = bin_dir / "mihomo.prev"
+    prev.mkdir()
+    (prev / "mihomo.v1.19.32").write_text("old-mihomo", encoding="utf-8")
+    monkeypatch.setattr(config, "MIHOMO_BIN", str(binary))
+    monkeypatch.setattr(config, "XRAY_DIR", str(tmp_path))
+
+    class Backend:
+        name = "mihomo"
+
+    monkeypatch.setattr(registry, "get_core", lambda *a, **k: Backend())
+    monkeypatch.setattr(registry, "active_services",
+                        lambda *a, **k: ("mihomo-reality", "mihomo-grpc"))
+    monkeypatch.setattr(shell, "service_active",
+                        lambda svc: svc == "mihomo-reality")
+    events = []
+    at_stop = []
+
+    def fake_run(cmd, *a, **kw):
+        events.append(list(cmd))
+        if list(cmd[:2]) == ["systemctl", "stop"]:
+            at_stop.append(binary.read_text(encoding="utf-8"))
+
+        class R:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+        return R()
+
+    monkeypatch.setattr(shell, "run", fake_run)
+    monkeypatch.setattr(shutil_mod, "copy2",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            AssertionError("copy2 used")))
+
+    r = CliRunner().invoke(vcli.cli, ["core", "rollback"])
+    assert r.exit_code == 0, r.output
+    assert at_stop == ["new-mihomo"]
+    assert binary.read_text(encoding="utf-8") == "old-mihomo"
+    assert config.vwn_conf_get("MIHOMO_VERSION") == "v1.19.32"
+    assert ["systemctl", "start", "mihomo-reality"] in events
+    assert ["systemctl", "stop", "mihomo-grpc"] not in events
+
+
+@pytest.mark.parametrize("exc", [RuntimeError("no prev"), OSError("disk")])
+def test_cli_core_rollback_errors_are_click_exceptions(
+        tmp_path, monkeypatch, exc):
+    from click.testing import CliRunner
+    from vwn import cli as vcli
+
+    class Backend:
+        name = "mihomo"
+
+    monkeypatch.setattr(registry, "get_core", lambda *a, **k: Backend())
+    monkeypatch.setattr(registry, "active_services", lambda *a, **k: ())
+    monkeypatch.setattr(versions, "rollback_mihomo",
+                        lambda *a, **k: (_ for _ in ()).throw(exc))
+    r = CliRunner().invoke(vcli.cli, ["core", "rollback"])
+    assert r.exit_code != 0
+    assert str(exc) in r.output
+    assert "Traceback" not in r.output
+
+
+@pytest.mark.parametrize("args", [
+    ["core", "update", "--check"],
+    ["update-mihomo", "--check"],
+])
+def test_cli_update_check_network_error_is_click_exception(monkeypatch, args):
+    from click.testing import CliRunner
+    from vwn import cli as vcli
+
+    monkeypatch.setattr(registry, "get_core",
+                        lambda *a, **k: mihomo_mod.MihomoBackend())
+    monkeypatch.setattr(versions, "current_version", lambda: "v0")
+    monkeypatch.setattr(versions, "latest_version",
+                        lambda: (_ for _ in ()).throw(OSError("network down")))
+    r = CliRunner().invoke(vcli.cli, args)
+    assert r.exit_code != 0
+    assert "network down" in r.output
+    assert "Traceback" not in r.output
+
+
+class _UpdateResp:
+    def __init__(self, data):
+        self._data = data
+        self._pos = 0
+
+    def read(self, n=-1):
+        if n is None or n < 0:
+            chunk = self._data[self._pos:]
+            self._pos = len(self._data)
+        else:
+            chunk = self._data[self._pos:self._pos + n]
+            self._pos += len(chunk)
+        return chunk
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def _update_zip_bytes(include_wheel=True):
+    import io
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        if include_wheel:
+            zf.writestr("vwnpy-0.2.0-py3-none-any.whl", b"wheel")
+        else:
+            zf.writestr("README.txt", b"no wheel")
+    return buf.getvalue()
+
+
+def test_cli_update_downloads_release_wheel_and_installs(monkeypatch):
+    import subprocess
+    import urllib.request
+    from types import SimpleNamespace
+    from click.testing import CliRunner
+    from vwn import cli as vcli
+
+    seen = {}
+
+    def fake_urlopen(url, timeout=None):
+        seen["url"] = url
+        seen["timeout"] = timeout
+        return _UpdateResp(_update_zip_bytes())
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    calls = []
+
+    def fake_run(cmd, *a, **kw):
+        calls.append(list(cmd))
+        return SimpleNamespace(returncode=0, stdout="0\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    r = CliRunner().invoke(vcli.cli, ["update"])
+    assert r.exit_code == 0, r.output
+    assert "releases/latest/download/vwnpy-wheel.zip" in seen["url"]
+    assert seen["timeout"] == 60
+    assert calls and calls[0][1:4] == ["-m", "pip", "install"]
+    assert any(str(arg).endswith(".whl") for arg in calls[0])
+    assert "Готово" in r.output
+
+
+def test_cli_update_download_error_is_click_exception(monkeypatch):
+    import urllib.request
+    from click.testing import CliRunner
+    from vwn import cli as vcli
+
+    monkeypatch.setattr(
+        urllib.request, "urlopen",
+        lambda *a, **k: (_ for _ in ()).throw(TimeoutError("timed out")))
+    r = CliRunner().invoke(vcli.cli, ["update"])
+    assert r.exit_code != 0
+    assert "Ошибка скачивания" in r.output
+    assert "Traceback" not in r.output
+
+
+def test_cli_update_bad_zip_is_click_exception(monkeypatch):
+    import urllib.request
+    from click.testing import CliRunner
+    from vwn import cli as vcli
+
+    monkeypatch.setattr(urllib.request, "urlopen",
+                        lambda *a, **k: _UpdateResp(b"not-a-zip"))
+    r = CliRunner().invoke(vcli.cli, ["update"])
+    assert r.exit_code != 0
+    assert "Ошибка архива" in r.output
+    assert "Traceback" not in r.output
+
+
+def test_cli_update_missing_wheel_is_click_exception(monkeypatch):
+    import urllib.request
+    from click.testing import CliRunner
+    from vwn import cli as vcli
+
+    monkeypatch.setattr(
+        urllib.request, "urlopen",
+        lambda *a, **k: _UpdateResp(_update_zip_bytes(False)))
+    r = CliRunner().invoke(vcli.cli, ["update"])
+    assert r.exit_code != 0
+    assert "wheel не найден" in r.output
+
+
+def test_cli_update_pip_failure_is_click_exception(monkeypatch):
+    import subprocess
+    import urllib.request
+    from types import SimpleNamespace
+    from click.testing import CliRunner
+    from vwn import cli as vcli
+
+    monkeypatch.setattr(
+        urllib.request, "urlopen",
+        lambda *a, **k: _UpdateResp(_update_zip_bytes()))
+    monkeypatch.setattr(
+        subprocess, "run",
+        lambda *a, **k: SimpleNamespace(
+            returncode=1, stdout="", stderr="pip boom"))
+    r = CliRunner().invoke(vcli.cli, ["update"])
+    assert r.exit_code != 0
+    assert "pip boom" in r.output
+    assert "Traceback" not in r.output
+
+
+def test_mihomo_restore_file_chowns_group_with_explicit_mode(
+        tmp_path, monkeypatch):
+    import grp
+    from types import SimpleNamespace
+
+    mdir = tmp_path / "mihomo"
+    monkeypatch.setattr(config, "MIHOMO_DIR", str(mdir))
+    monkeypatch.setattr(grp, "getgrnam",
+                        lambda name: SimpleNamespace(gr_gid=2222)
+                        if name == "mihomo"
+                        else (_ for _ in ()).throw(KeyError(name)))
+    chowns = []
+    monkeypatch.setattr(mihomo_mod.os, "fchown",
+                        lambda fd, uid, gid: chowns.append((uid, gid)))
+    path = mdir / "reality" / "reality.yaml"
+    mihomo_mod._restore_file_snapshot(
+        str(path), (b"log-level: silent\n", 0o640))
+
+    assert chowns == [(-1, 2222)]
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640
+
+
+def test_mihomo_protocol_transaction_restores_enabled_inactive(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "SYSTEMD_DIR", str(tmp_path / "systemd"))
+    monkeypatch.setattr(config, "MIHOMO_DIR", str(tmp_path / "mihomo"))
+    monkeypatch.setattr(config, "NGINX_LOOPBACK_CONF",
+                        str(tmp_path / "xray.conf"))
+    monkeypatch.setattr(config, "NGINX_MAIN_CONF",
+                        str(tmp_path / "nginx.conf"))
+    monkeypatch.setattr(config, "vwn_conf_get", lambda key: None)
+    monkeypatch.setattr(mihomo_mod, "_service_enabled", lambda svc: True)
+    monkeypatch.setattr(mihomo_mod.shell, "service_active", lambda svc: False)
+    calls = []
+    monkeypatch.setattr(mihomo_mod.shell, "run",
+                        lambda cmd, *a, **k: calls.append(list(cmd)))
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with mihomo_mod._protocol_transaction():
+            raise RuntimeError("boom")
+
+    cmds = [c for c in calls if c and c[0] == "systemctl"]
+    for svc in config.MIHOMO_SERVICES:
+        assert ["systemctl", "enable", svc] in cmds
+        assert ["systemctl", "disable", svc] not in cmds
+        assert ["systemctl", "stop", svc] in cmds
+
+
+def test_mihomo_protocol_transaction_restores_subscriptions(tmp_path, monkeypatch):
+    from vwn.modules import sub as sub_mod
+
+    monkeypatch.setattr(config, "SYSTEMD_DIR", str(tmp_path / "systemd"))
+    monkeypatch.setattr(config, "MIHOMO_DIR", str(tmp_path / "mihomo"))
+    monkeypatch.setattr(config, "NGINX_LOOPBACK_CONF", str(tmp_path / "xray.conf"))
+    monkeypatch.setattr(config, "NGINX_MAIN_CONF", str(tmp_path / "nginx.conf"))
+    subdir = tmp_path / "sub"
+    subdir.mkdir()
+    (subdir / "old.txt").write_text("old")
+    monkeypatch.setattr(sub_mod, "SUB_DIR", str(subdir))
+    monkeypatch.setattr(config, "vwn_conf_get", lambda key: None)
+    monkeypatch.setattr(mihomo_mod, "_service_enabled", lambda svc: False)
+    monkeypatch.setattr(mihomo_mod.shell, "service_active", lambda svc: False)
+    monkeypatch.setattr(mihomo_mod.shell, "run", lambda *a, **k: None)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with mihomo_mod._protocol_transaction():
+            (subdir / "old.txt").write_text("changed")
+            (subdir / "new.txt").write_text("new")
+            raise RuntimeError("boom")
+
+    assert (subdir / "old.txt").read_text() == "old"
+    assert not (subdir / "new.txt").exists()

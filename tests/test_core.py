@@ -1,4 +1,9 @@
 import os
+import stat
+import zipfile
+from types import SimpleNamespace
+
+import pytest
 
 import vwn.core.config as config
 from vwn.core.validate import (validate_port, validate_domain, validate_url,
@@ -51,8 +56,11 @@ def test_render_config(tmp_path):
 
 
 def test_find_free_port():
-    p = find_free_port(50001, 50001)
-    assert p == 50001
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        p = s.getsockname()[1]
+    assert find_free_port(p, p) == p
 
 
 def test_generate_random_path():
@@ -302,3 +310,320 @@ def test_services_active_short_output_and_empty(monkeypatch):
     assert shell.services_active(["a", "b"]) == {"a": True, "b": False}
     assert shell.services_active([]) == {}
     assert len(calls) == 1
+
+
+def _setup_install_xray(tmp_path, monkeypatch, *, arch="x86_64",
+                        curl_rc=0, zip_bytes=None, probe_rc=0,
+                        active="active", copy_fail=False,
+                        restart_fail=False):
+    from vwn.core import system
+
+    bin_path = tmp_path / "bin" / "xray"
+    bin_path.parent.mkdir(parents=True, exist_ok=True)
+    bin_path.write_bytes(b"old-binary")
+    monkeypatch.setattr(config, "XRAY_BIN", str(bin_path))
+    monkeypatch.setattr(system, "_install_geo_databases", lambda: None)
+    monkeypatch.setattr(system, "_xray_service_units",
+                        lambda: ["xray-reality"])
+    monkeypatch.setattr(system.platform, "machine", lambda: arch)
+
+    if zip_bytes is None:
+        zip_bytes = b""
+    calls = []
+    state = {"restart_failed": False}
+
+    def fake_run(cmd, *a, **kw):
+        calls.append(list(cmd))
+        if cmd[0] == "curl":
+            if curl_rc == 0:
+                out = cmd[cmd.index("-o") + 1]
+                with open(out, "wb") as fh:
+                    fh.write(zip_bytes)
+            return SimpleNamespace(returncode=curl_rc, stdout="", stderr="")
+        if cmd[0] == "systemctl":
+            action = cmd[1]
+            if action == "is-active":
+                rc = 0 if active == "active" else 3
+                return SimpleNamespace(returncode=rc, stdout=active + "\n",
+                                       stderr="")
+            if action == "restart" and restart_fail and not state["restart_failed"]:
+                state["restart_failed"] = True
+                raise OSError("restart failed")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if len(cmd) >= 2 and cmd[1] == "version" and \
+                os.path.basename(cmd[0]).startswith(".xray-"):
+            return SimpleNamespace(returncode=probe_rc,
+                                   stdout="Xray 25.3.1 (Xray, Penetrates)\n"
+                                   if probe_rc == 0 else "",
+                                   stderr="" if probe_rc == 0 else "bad binary")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(system.shell, "run", fake_run)
+    if copy_fail:
+        def bad_copy(*a, **kw):
+            raise OSError("disk full")
+        monkeypatch.setattr(system.shutil, "copyfile", bad_copy)
+
+    real_makedirs = os.makedirs
+    real_open = open
+
+    def fake_makedirs(path, *a, **kw):
+        if str(path) == "/var/log/xray":
+            path = str(tmp_path / "log")
+        return real_makedirs(path, *a, **kw)
+
+    def fake_open(path, *a, **kw):
+        if str(path).startswith("/var/log/xray/"):
+            path = str(tmp_path / "log" / os.path.basename(path))
+        return real_open(path, *a, **kw)
+
+    monkeypatch.setattr(system.os, "makedirs", fake_makedirs)
+    monkeypatch.setattr(system, "open", fake_open, raising=False)
+    return system, bin_path, calls, state
+
+
+def _make_xray_zip(tmp_path, name="xray.zip", member="xray"):
+    p = tmp_path / name
+    with zipfile.ZipFile(p, "w") as zf:
+        zf.writestr(member, "#!/bin/sh\necho Xray 25.3.1\n")
+    return p.read_bytes()
+
+
+def test_install_xray_success_swaps_and_restarts_once(tmp_path, monkeypatch):
+    zip_bytes = _make_xray_zip(tmp_path)
+    system, bin_path, calls, _ = _setup_install_xray(
+        tmp_path, monkeypatch, zip_bytes=zip_bytes)
+
+    system.install_xray()
+
+    assert bin_path.read_bytes() == b"#!/bin/sh\necho Xray 25.3.1\n"
+    old = tmp_path / "bin" / "xray.old"
+    assert old.read_bytes() == b"old-binary"
+    assert config.vwn_conf_get("XRAY_VERSION") == "25.3.1"
+    assert ["systemctl", "stop", "xray-reality"] in calls
+    assert calls.count(["systemctl", "restart", "xray-reality"]) == 1
+    assert ["systemctl", "daemon-reload"] in calls
+    probe_idx = next(i for i, c in enumerate(calls)
+                     if len(c) >= 2 and c[1] == "version"
+                     and os.path.basename(c[0]).startswith(".xray-"))
+    stop_idx = calls.index(["systemctl", "stop", "xray-reality"])
+    assert probe_idx < stop_idx
+    # временный бинарь создаётся в целевом каталоге, а не в /tmp
+    assert os.path.dirname(calls[probe_idx][0]) == str(bin_path.parent)
+
+
+def test_install_xray_does_not_stop_inactive_units(tmp_path, monkeypatch):
+    zip_bytes = _make_xray_zip(tmp_path)
+    system, bin_path, calls, _ = _setup_install_xray(
+        tmp_path, monkeypatch, zip_bytes=zip_bytes, active="inactive")
+
+    system.install_xray()
+
+    assert bin_path.read_bytes() == b"#!/bin/sh\necho Xray 25.3.1\n"
+    assert not any(c[:2] == ["systemctl", "stop"] for c in calls)
+    assert not any(c[:2] == ["systemctl", "restart"] for c in calls)
+
+
+def test_install_xray_failures_leave_binary_and_services(tmp_path, monkeypatch):
+    cases = [
+        {"curl_rc": 1},
+        {"zip_bytes": b"not a zip"},
+        {"arch": "riscv64"},
+        {"zip_bytes": _make_xray_zip(tmp_path), "probe_rc": 1},
+        {"zip_bytes": _make_xray_zip(tmp_path), "copy_fail": True},
+    ]
+    for opts in cases:
+        with pytest.raises(RuntimeError):
+            system, bin_path, calls, _ = _setup_install_xray(
+                tmp_path, monkeypatch, **opts)
+            system.install_xray()
+        assert bin_path.read_bytes() == b"old-binary"
+        assert not (tmp_path / "bin" / "xray.old").exists()
+        assert not any(c[:2] == ["systemctl", "stop"] for c in calls)
+        assert not any(c[:2] == ["systemctl", "restart"] for c in calls)
+        assert not list((tmp_path / "bin").glob(".xray-*"))
+
+
+def test_install_xray_restores_on_error_after_swap(tmp_path, monkeypatch):
+    zip_bytes = _make_xray_zip(tmp_path)
+    system, bin_path, calls, _ = _setup_install_xray(
+        tmp_path, monkeypatch, zip_bytes=zip_bytes, restart_fail=True)
+
+    with pytest.raises(OSError):
+        system.install_xray()
+
+    assert bin_path.read_bytes() == b"old-binary"
+    assert not (tmp_path / "bin" / "xray.old").exists()
+    restarts = [c for c in calls if c[:2] == ["systemctl", "restart"]]
+    assert len(restarts) == 2
+    assert config.vwn_conf_get("XRAY_VERSION") is None
+
+
+def _geo_env(tmp_path, monkeypatch):
+    from vwn.core import system
+
+    geo = tmp_path / "xray-geo"
+    mmdb = tmp_path / "share" / "GeoLite2-Country.mmdb"
+    monkeypatch.setattr(system, "XRAY_GEO_DIR", str(geo))
+    monkeypatch.setattr(system, "MMDB_FILE", str(mmdb))
+    calls = []
+    state = {"rc": 0, "payload": b"new-data"}
+
+    def fake_run(cmd, *a, **kw):
+        calls.append(list(cmd))
+        out = cmd[cmd.index("-o") + 1]
+        if state["rc"] == 0 and state["payload"]:
+            with open(out, "wb") as fh:
+                fh.write(state["payload"])
+        return SimpleNamespace(returncode=state["rc"], stdout="",
+                               stderr="err" if state["rc"] else "")
+
+    monkeypatch.setattr(system.shell, "run", fake_run)
+    return system, geo, mmdb, calls, state
+
+
+def test_install_geo_databases_atomic_success_and_modes(tmp_path, monkeypatch):
+    system, geo, mmdb, calls, state = _geo_env(tmp_path, monkeypatch)
+    state["payload"] = b"geo-payload"
+
+    system._install_geo_databases()
+
+    for name in ("geoip.dat", "geosite.dat"):
+        p = geo / name
+        assert p.read_bytes() == b"geo-payload"
+        assert stat.S_IMODE(p.stat().st_mode) == 0o644
+    assert mmdb.read_bytes() == b"geo-payload"
+    assert stat.S_IMODE(mmdb.stat().st_mode) == 0o644
+    outs = [c[c.index("-o") + 1] for c in calls]
+    assert len(outs) == 3
+    for out in outs:
+        assert os.path.dirname(out) in (str(geo), str(mmdb.parent))
+        assert os.path.basename(out).endswith(".tmp")
+        assert not os.path.exists(out)
+    assert not list(geo.glob(".*.tmp"))
+    assert not list(mmdb.parent.glob(".*.tmp"))
+
+
+def test_install_geo_databases_failure_keeps_old_files(tmp_path, monkeypatch):
+    system, geo, mmdb, calls, state = _geo_env(tmp_path, monkeypatch)
+    geo.mkdir(parents=True)
+    old = b"old-geo-bytes"
+    for name in ("geoip.dat", "geosite.dat"):
+        (geo / name).write_bytes(old)
+
+    state["rc"] = 1
+    state["payload"] = b"partial-download"
+    system._install_geo_databases()
+    for name in ("geoip.dat", "geosite.dat"):
+        assert (geo / name).read_bytes() == old
+    assert not mmdb.exists()
+
+    state["rc"] = 0
+    state["payload"] = b""
+    system._install_geo_databases()
+    for name in ("geoip.dat", "geosite.dat"):
+        assert (geo / name).read_bytes() == old
+    assert not mmdb.exists()
+    assert not list(geo.glob(".*.tmp"))
+    assert not list(mmdb.parent.glob(".*.tmp"))
+
+
+def test_geo_databases_mmdb_redownload_only_if_missing_or_empty(
+        tmp_path, monkeypatch):
+    system, geo, mmdb, calls, state = _geo_env(tmp_path, monkeypatch)
+    mmdb.parent.mkdir(parents=True)
+    mmdb.write_bytes(b"")
+    state["payload"] = b"mmdb-new"
+
+    system._install_geo_databases()
+    assert mmdb.read_bytes() == b"mmdb-new"
+    assert stat.S_IMODE(mmdb.stat().st_mode) == 0o644
+
+    calls.clear()
+    state["payload"] = b"should-not-replace"
+    system._install_geo_databases()
+    assert not any("GeoLite2-Country.mmdb" in " ".join(c) for c in calls)
+    assert mmdb.read_bytes() == b"mmdb-new"
+
+
+def test_nginx_main_conf_mode_and_enospc_keeps_old(tmp_path, monkeypatch):
+    from vwn.core import system
+
+    dest = tmp_path / "nginx.conf"
+    dest.write_text("old-nginx-conf", encoding="utf-8")
+    monkeypatch.setattr(config, "NGINX_MAIN_CONF", str(dest))
+
+    system._write_nginx_main_conf()
+    assert stat.S_IMODE(dest.stat().st_mode) == 0o644
+    before = dest.read_text(encoding="utf-8")
+
+    def fail_replace(src, dst):
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as m:
+        m.setattr(system.os, "replace", fail_replace)
+        with pytest.raises(OSError):
+            system._write_nginx_main_conf()
+    assert dest.read_text(encoding="utf-8") == before
+    assert not list(tmp_path.glob(".nginx.conf.*.tmp"))
+
+
+def test_drop_zero_body_buffer_sets_mode_0644(tmp_path):
+    from vwn.core import system
+
+    p = tmp_path / "xray.conf"
+    p.write_text("server {\n    client_body_buffer_size 0;\n}\n",
+                 encoding="utf-8")
+    os.chmod(p, 0o600)
+    system._drop_zero_body_buffer(str(p))
+    assert stat.S_IMODE(p.stat().st_mode) == 0o644
+    assert "client_body_buffer_size" not in p.read_text(encoding="utf-8")
+
+
+def test_write_atomic_chowns_service_group_with_explicit_mode(
+        tmp_path, monkeypatch):
+    import grp
+    from vwn.core import atomic
+
+    xdir = tmp_path / "xray"
+    xdir.mkdir()
+    mdir = tmp_path / "mihomo"
+    monkeypatch.setattr(config, "XRAY_DIR", str(xdir))
+    monkeypatch.setattr(config, "MIHOMO_DIR", str(mdir))
+    groups = {
+        "xray": SimpleNamespace(gr_gid=1111),
+        "mihomo": SimpleNamespace(gr_gid=2222),
+    }
+    monkeypatch.setattr(grp, "getgrnam", lambda name: groups[name])
+    chowns = []
+    monkeypatch.setattr(atomic.os, "fchown",
+                        lambda fd, uid, gid: chowns.append((uid, gid)))
+
+    xpath = xdir / "xray-reality.json"
+    dpath = xdir / "xray-reality.json.disabled"
+    mpath = mdir / "reality" / "reality.yaml"
+    atomic.write_atomic(str(xpath), "{}", mode=0o640)
+    atomic.write_atomic(str(dpath), "{}", mode=0o640)
+    atomic.write_atomic(str(mpath), "a: 1\n", mode=0o640)
+
+    assert chowns == [(-1, 1111), (-1, 1111), (-1, 2222)]
+    for p in (xpath, dpath, mpath):
+        assert stat.S_IMODE(p.stat().st_mode) == 0o640
+
+
+def test_write_atomic_missing_service_group_is_graceful(tmp_path, monkeypatch):
+    import grp
+    from vwn.core import atomic
+
+    xdir = tmp_path / "xray"
+    xdir.mkdir()
+    monkeypatch.setattr(config, "XRAY_DIR", str(xdir))
+
+    def missing(name):
+        raise KeyError(name)
+
+    monkeypatch.setattr(grp, "getgrnam", missing)
+    p = xdir / "grpc.json"
+    atomic.write_atomic(str(p), "{}", mode=0o640)
+    assert p.read_text(encoding="utf-8") == "{}"
+    assert stat.S_IMODE(p.stat().st_mode) == 0o640

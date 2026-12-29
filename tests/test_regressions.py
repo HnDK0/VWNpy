@@ -205,3 +205,23 @@ def test_build_qr_url_has_no_init_side_effects(monkeypatch):
     import pytest
     with pytest.raises(ValueError, match="CDN"):
         sub.build_qr_url("grpc")
+
+
+def test_readme_matches_cli_and_menu():
+    from pathlib import Path
+    from vwn.tui import menu
+
+    text = (Path(__file__).resolve().parents[1] / "README.md").read_text(
+        encoding="utf-8")
+    assert "wheel из GitHub Releases" in text
+    assert "с git" not in text and "git pull" not in text
+    assert "vwn provision --domain" in text
+    assert "[--domain]" not in text
+    qr_line = next(line for line in text.splitlines() if "vwn qr" in line)
+    for kind in ("reality", "grpc", "xhttp", "xhttp-cdn", "ws"):
+        assert kind in qr_line
+    assert f"{len(menu._main_items())} разделов" in text
+    assert "15 подменю" not in text
+    assert "--no-warp" in text and "--psiphon-warp" in text
+    for method in ("native", "amnezia", "warp-svc"):
+        assert method in text

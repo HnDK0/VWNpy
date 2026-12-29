@@ -5,29 +5,125 @@
 """
 
 import json
+import logging
 
 from vwn.core import shell
-from vwn.core.color import C
+from vwn.core.color import C, _err
+
+_logger = logging.getLogger(__name__)
 
 _TUNNEL_TAGS = {"warp", "psiphon", "tor", "relay"}
+_TUNNEL_PRIORITY = ("warp", "psiphon", "tor", "relay")
 
 
 def _is_any_tunnel_tag(tag: str) -> bool:
     return tag in _TUNNEL_TAGS or tag.startswith("warp-")
 
 
+def tunnel_family(outbound_tag: str) -> str:
+    """Семейство туннеля по outboundTag (warp-native → warp и т.п.)."""
+    if outbound_tag == "warp" or outbound_tag.startswith("warp-"):
+        return "warp"
+    if outbound_tag in _TUNNEL_TAGS:
+        return outbound_tag
+    return ""
+
+
+def _is_global_rule(rule: dict) -> bool:
+    return (not rule.get("inboundTag")
+            and rule.get("port") == "0-65535")
+
+
 def insert_before_catchall(rules: list, rule: dict) -> None:
-    """Вставить routing rule перед catch-all (port 0-65535 → не-tunnel outbound).
+    """Вставить routing rule перед catch-all и чужим Global.
 
     Xray: first-match. Catch-all должен быть последним.
     DNS, ads, private, bittorrent — ДО туннеля.
-    Туннельный rule — перед catch-all, после всего остального.
+    Split-правило должно матчиться раньше чужого Global, иначе недостижимо.
     """
+    own_global = _is_global_rule(rule)
     for i, r in enumerate(rules):
-        if r.get("port") == "0-65535" and not _is_any_tunnel_tag(r.get("outboundTag", "")):
+        if not _is_global_rule(r):
+            continue
+        tag = r.get("outboundTag", "")
+        if own_global:
+            # Global другого туннеля не является catch-all: вставляем перед
+            # финальным catch-all (non-tunnel), как и раньше.
+            barrier = not _is_any_tunnel_tag(tag)
+        else:
+            # Split обязан матчиться раньше любого чужого Global.
+            barrier = True
+        if barrier:
             rules.insert(i, rule)
             return
     rules.append(rule)
+
+
+def _tunnel_stopped(tag: str) -> bool:
+    if tag != "warp":
+        return False
+    from vwn.core import config
+
+    return (config.vwn_conf_get("WARP_STOPPED") or "") == "1"
+
+
+def normalize_tunnel_conflicts() -> str:
+    """Оставить один Global-туннель (приоритет warp→psiphon→tor→relay).
+
+    Возвращает семейство победителя ("" если Global нет).
+    """
+    import os
+
+    from vwn.core import config
+    from vwn.core.atomic import write_atomic
+    from vwn.modules._outbound import _paths, read_cfg
+
+    cfgs: list[tuple[str, dict]] = []
+    for path in _paths():
+        if not os.path.isfile(path):
+            continue
+        cfg = read_cfg(path)
+        if cfg is not None:
+            cfgs.append((path, cfg))
+    candidates: set[str] = set()
+    for tag in _TUNNEL_PRIORITY:
+        if _tunnel_stopped(tag):
+            continue
+        if (config.vwn_conf_get(f"{tag.upper()}_TUNNEL_MODE") or "") == "Global":
+            candidates.add(tag)
+    for _, cfg in cfgs:
+        for rule in (cfg.get("routing", {}) or {}).get("rules", []) or []:
+            family = tunnel_family(rule.get("outboundTag", ""))
+            if family and not _tunnel_stopped(family) and _is_global_rule(rule):
+                candidates.add(family)
+    winner = next((tag for tag in _TUNNEL_PRIORITY if tag in candidates), "")
+    losers = candidates - {winner}
+    if not losers:
+        return winner
+    for tag in _TUNNEL_PRIORITY:
+        if tag not in losers:
+            continue
+        key = f"{tag.upper()}_TUNNEL_MODE"
+        if (config.vwn_conf_get(key) or "") == "Global":
+            config.vwn_conf_del(key)
+            _logger.warning("конфликт Global-туннелей: сброшен %s", key)
+            _err.print(
+                f"туннели: конфликт Global — {key} сброшен "
+                f"(приоритет: {' → '.join(_TUNNEL_PRIORITY)})")
+    for path, cfg in cfgs:
+        routing = cfg.get("routing")
+        if not isinstance(routing, dict):
+            continue
+        rules = routing.get("rules", []) or []
+        new_rules = [
+            r for r in rules
+            if not (_is_global_rule(r)
+                    and tunnel_family(r.get("outboundTag", "")) in losers)
+        ]
+        if new_rules != rules:
+            routing["rules"] = new_rules
+            write_atomic(path, json.dumps(cfg, indent=2, ensure_ascii=False))
+    return winner
 
 
 def _match_tunnel_tag(outbound_tag: str, tag: str) -> bool:
@@ -85,7 +181,15 @@ def get_tunnel_mode_current(tag: str) -> str:
     return get_tunnel_mode(tunnel_state.load_effective(), tag)
 
 
-def render_tunnel_status(name: str, mode: str, active: bool, country: str = "", method: str = "") -> str:
+def render_tunnel_status(name: str, mode: str, active: bool, country: str = "",
+                         method: str = "", stopped: bool = False) -> str:
+    if stopped:
+        state = C["yellow"] + "STOPPED" + C["reset"]
+        if method:
+            state += f" ({method})"
+        if country:
+            state += f" ({country})"
+        return f"{name:10} : {state}"
     if not active:
         state = C["red"] + "OFF" + C["reset"]
     elif mode == "Global":

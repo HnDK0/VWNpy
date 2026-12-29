@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
-import tempfile
+from contextlib import contextmanager
 
 from vwn.core import config, shell
+from vwn.core.atomic import write_atomic
 from vwn.modules import users as users_mod
 
 from .base import ProvisionParams
 from . import keystore
+
+_logger = logging.getLogger(__name__)
 
 _UNIT_TPL = """[Unit]
 Description=VWN mihomo {proto}
@@ -94,22 +98,11 @@ def _yaml_dump(obj, indent: int = 0) -> list[str]:
     return lines
 
 
-def _write_config(path: str, data: dict) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    text = "\n".join(_yaml_dump(data)) + "\n"
-    fd, tmp = tempfile.mkstemp(prefix=".mihomo-", dir=os.path.dirname(path))
-    try:
-        os.fchmod(fd, 0o600)
-    except BaseException:
-        os.close(fd)
-        raise
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+def _config_text(data: dict) -> str:
+    return "\n".join(_yaml_dump(data)) + "\n"
+
+
+def _apply_perms(path: str) -> None:
     try:
         os.chmod(path, 0o640)
         if os.geteuid() == 0:
@@ -118,6 +111,42 @@ def _write_config(path: str, data: dict) -> None:
             os.chown(path, 0, gid)
     except (OSError, KeyError):
         pass
+
+
+def _write_temp(tmp: str, content: "str | bytes") -> None:
+    data = content.encode("utf-8") if isinstance(content, str) else content
+    os.makedirs(os.path.dirname(tmp) or ".", exist_ok=True)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    _apply_perms(tmp)
+
+
+def _unlink_quiet(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _write_config(path: str, data: dict) -> None:
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    tmp = os.path.join(directory, f".{os.path.basename(path)}.tmp")
+    _write_temp(tmp, _config_text(data))
+    try:
+        os.replace(tmp, path)
+        _apply_perms(path)
+    finally:
+        if os.path.exists(tmp):
+            _unlink_quiet(tmp)
 
 
 def _dns() -> dict:
@@ -156,8 +185,9 @@ def _base_config(proxies: "list[dict] | None" = None,
                  extra_rules: "list[str] | None" = None,
                  extra_listeners: "list[dict] | None" = None) -> dict:
     v6 = bool(config.vwn_conf_get("DNS_V6_PRIMARY"))
+    from vwn.modules import privacy
     data = {
-        "log-level": config.vwn_conf_get("MIHOMO_LOG_LEVEL") or "warning",
+        "log-level": privacy._mihomo_effective_log_level(),
         "mode": "rule",
         "ipv6": v6,
         "external-controller": "",
@@ -304,11 +334,16 @@ def _ensure_dirs() -> None:
             pass
 
 
-def _render_all(params: ProvisionParams, users: list[dict]) -> dict[str, str]:
+def _render_specs(params: ProvisionParams, users: list[dict],
+                  from_state_only: bool = False) -> list[tuple[str, str, dict]]:
+    from vwn.core import tunnel_state
     from . import mihomo_tunnels
 
-    _ensure_dirs()
-    proxies, extra_rules, socks_listeners = mihomo_tunnels.state()
+    if from_state_only:
+        proxies, extra_rules, socks_listeners = mihomo_tunnels.state_from_configs(
+            [tunnel_state.load_effective()])
+    else:
+        proxies, extra_rules, socks_listeners = mihomo_tunnels.state()
     disabled = _disabled_protocols()
     socks_key = next(
         (k for k in ("reality", "grpc", "xhttp", "ws") if k not in disabled),
@@ -320,13 +355,73 @@ def _render_all(params: ProvisionParams, users: list[dict]) -> dict[str, str]:
         "xhttp": _loopback_listener("xhttp", params, users),
         "ws": _loopback_listener("ws", params, users),
     }
-    paths = {}
+    specs = []
     for key, listener in files.items():
         listeners = [listener]
         if key == socks_key:
             listeners.extend(socks_listeners)
         data = _base_config(proxies, extra_rules, listeners)
         path = os.path.join(config.MIHOMO_DIR, key, _CONFIG_NAMES[key])
+        specs.append((key, path, data))
+    return specs
+
+
+def _stage_and_commit(specs: list[tuple[str, str, dict]],
+                      validate) -> dict[str, str]:
+    """Записать все YAML в staging, провалидировать все, затем заменить."""
+    staged: list[tuple[str, str, str]] = []
+    try:
+        for key, path, data in specs:
+            tmp = os.path.join(os.path.dirname(path),
+                               f".{os.path.basename(path)}.tmp")
+            _write_temp(tmp, _config_text(data))
+            staged.append((key, tmp, path))
+        for _, tmp, _ in staged:
+            validate(tmp)
+    except BaseException:
+        for _, tmp, _ in staged:
+            _unlink_quiet(tmp)
+        raise
+    old: dict[str, "bytes | None"] = {}
+    for _, _, path in staged:
+        try:
+            with open(path, "rb") as fh:
+                old[path] = fh.read()
+        except OSError:
+            old[path] = None
+    replaced: list[str] = []
+    try:
+        for _, tmp, path in staged:
+            os.replace(tmp, path)
+            _apply_perms(path)
+            replaced.append(path)
+    except BaseException:
+        for path in replaced:
+            content = old.get(path)
+            try:
+                if content is None:
+                    if os.path.exists(path):
+                        os.unlink(path)
+                else:
+                    with open(path, "wb") as fh:
+                        fh.write(content)
+                    _apply_perms(path)
+            except OSError as exc:
+                _logger.warning("не удалось откатить %s: %s", path, exc)
+        for _, tmp, _ in staged:
+            _unlink_quiet(tmp)
+        raise
+    return {key: path for key, _, path in staged}
+
+
+def _render_all(params: ProvisionParams, users: list[dict],
+                validate=None, from_state_only: bool = False) -> dict[str, str]:
+    _ensure_dirs()
+    specs = _render_specs(params, users, from_state_only=from_state_only)
+    if validate is not None:
+        return _stage_and_commit(specs, validate)
+    paths = {}
+    for key, path, data in specs:
         _write_config(path, data)
         paths[key] = path
     return paths
@@ -351,17 +446,13 @@ def _params_from_conf(users: list[dict]) -> ProvisionParams:
         domain = validate_domain(domain)
     except ValueError:
         _err.print(f"mihomo: DOMAIN={domain!r} некорректен — используется example.com")
-        domain = "example.com"
+        domain = _xray.resolve_domain_conf(domain)
     try:
         stub = validate_url(stub)
     except ValueError:
         _err.print(f"mihomo: STUB_URL={stub!r} некорректен — используется https://example.com")
         stub = "https://example.com/"
-    try:
-        grpc_service = validate_grpc_service(grpc_service)
-    except ValueError:
-        _err.print(f"mihomo: GRPC_SERVICE={grpc_service!r} некорректен — используется grpc")
-        grpc_service = "grpc"
+    grpc_service = _xray.resolve_grpc_service_conf(grpc_service)
     xhttp_path = _xray._conf_path(xhttp_path or "", "/xhttp", "XHTTP_PATH") or "/xhttp"
     reality_xhttp = _xray._conf_path(
         config.vwn_conf_get("REALITY_XHTTP_PATH") or "", xhttp_path,
@@ -417,6 +508,8 @@ def _render_nginx(params: ProvisionParams) -> None:
         domain = validate_domain(domain)
     except ValueError:
         _err.print(f"mihomo: DOMAIN={domain!r} некорректен — используется example.com")
+        if domain == (config.vwn_conf_get("DOMAIN") or ""):
+            config.vwn_conf_set("DOMAIN", "example.com")
         domain = "example.com"
     stub = params.stub
     try:
@@ -424,19 +517,16 @@ def _render_nginx(params: ProvisionParams) -> None:
     except ValueError:
         _err.print(f"mihomo: STUB_URL={stub!r} некорректен — используется https://example.com")
         stub = "https://example.com/"
-    grpc_service = params.grpc_service
+    grpc_service = xray.resolve_grpc_service_conf(params.grpc_service)
     try:
-        grpc_service = validate_grpc_service(grpc_service)
-    except ValueError:
-        _err.print(f"mihomo: GRPC_SERVICE={grpc_service!r} некорректен — используется grpc")
-        grpc_service = "grpc"
-    try:
-        xhttp_path = xray._norm_path(params.xhttp_path) if params.xhttp_path else "/xhttp"
+        xhttp_path = (xray.validate_public_path(params.xhttp_path)
+                      if params.xhttp_path else "/xhttp")
     except ValueError:
         _err.print(f"mihomo: XHTTP_PATH={params.xhttp_path!r} некорректен — /xhttp")
         xhttp_path = "/xhttp"
     try:
-        ws_path = xray._norm_path(params.ws_path) if params.ws_path else ""
+        ws_path = (xray.validate_public_path(params.ws_path)
+                   if params.ws_path else "")
     except ValueError:
         _err.print(f"mihomo: WS_PATH={params.ws_path!r} некорректен — /ws")
         ws_path = "/ws"
@@ -500,6 +590,159 @@ def _render_nginx(params: ProvisionParams) -> None:
         XRAY_GRPC_PORT=config.XRAY_GRPC_PORT,
         XRAY_XHTTP_PORT=config.XRAY_XHTTP_PORT,
     )
+    from vwn.modules import privacy
+    privacy._apply_privacy_to_configs()
+
+
+def _read_bytes(path: str):
+    try:
+        with open(path, "rb") as fh:
+            content = fh.read()
+        mode = os.stat(path).st_mode & 0o7777
+        return content, mode
+    except OSError:
+        return None
+
+
+def _snapshot_tree(directory: str):
+    if not os.path.isdir(directory):
+        return None
+    snap = {}
+    for root, _dirs, files in os.walk(directory):
+        for name in files:
+            path = os.path.join(root, name)
+            entry = _read_bytes(path)
+            if entry is not None:
+                snap[os.path.relpath(path, directory)] = entry
+    return snap
+
+
+def _restore_tree(directory: str, snap) -> bool:
+    if snap is None:
+        if os.path.isdir(directory):
+            shutil.rmtree(directory, ignore_errors=True)
+            return True
+        return False
+    changed = False
+    os.makedirs(directory, exist_ok=True)
+    current = _snapshot_tree(directory) or {}
+    for rel in list(current):
+        if rel not in snap:
+            try:
+                os.remove(os.path.join(directory, rel))
+                changed = True
+            except OSError as exc:
+                _logger.warning("не удалось удалить %s: %s",
+                                os.path.join(directory, rel), exc)
+    for rel, (content, mode) in snap.items():
+        if current.get(rel) == (content, mode):
+            continue
+        path = os.path.join(directory, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(content)
+        try:
+            os.chmod(path, mode)
+        except OSError:
+            pass
+        changed = True
+    return changed
+
+
+def _restore_file_snapshot(path: str, snap) -> bool:
+    if _read_bytes(path) == snap:
+        return False
+    if snap is None:
+        if os.path.exists(path):
+            os.unlink(path)
+            return True
+        return False
+    write_atomic(path, snap[0], mode=snap[1])
+    return True
+
+
+def _service_enabled(svc: str) -> bool:
+    r = shell.run(["systemctl", "is-enabled", "--quiet", svc], check=False)
+    return r is not None and getattr(r, "returncode", 1) == 0
+
+
+@contextmanager
+def _protocol_transaction():
+    """Снимок состояния для enable/disable_protocol с полным откатом."""
+    from vwn.core import tunnel_state
+    from vwn.modules import sub as sub_mod
+
+    sub_dir = sub_mod.SUB_DIR
+    conf_snap = {key: config.vwn_conf_get(key)
+                 for key in ("DISABLED_PROTOCOLS", "TUNNELS_STATE")}
+    files = [os.path.join(config.MIHOMO_DIR, key, _CONFIG_NAMES[key])
+             for key in _CONFIG_NAMES]
+    files.extend([config.NGINX_LOOPBACK_CONF, config.NGINX_MAIN_CONF])
+    try:
+        files.append(tunnel_state.runtime_file())
+    except Exception:
+        pass
+    file_snap = {path: _read_bytes(path) for path in files}
+    sub_snap = _snapshot_tree(sub_dir)
+    units_snap = {}
+    for svc in _SERVICE_NAMES.values():
+        unit = os.path.join(config.SYSTEMD_DIR, svc + ".service")
+        units_snap[unit] = _read_bytes(unit)
+        dropin_dir = os.path.join(config.SYSTEMD_DIR, svc + ".service.d")
+        units_snap[dropin_dir] = _snapshot_tree(dropin_dir)
+    services = list(_SERVICE_NAMES.values())
+    active_snap = {svc: shell.service_active(svc) for svc in services}
+    enabled_snap = {svc: _service_enabled(svc) for svc in services}
+    state = {"nginx_reloaded": False}
+    try:
+        yield state
+    except BaseException:
+        for key, value in conf_snap.items():
+            if value is None:
+                config.vwn_conf_del(key)
+            else:
+                config.vwn_conf_set(key, value)
+        for path, snap in file_snap.items():
+            try:
+                _restore_file_snapshot(path, snap)
+            except OSError as exc:
+                _logger.warning("не удалось восстановить %s: %s", path, exc)
+        units_changed = False
+        for path, snap in units_snap.items():
+            try:
+                if path.endswith(".service.d"):
+                    units_changed = _restore_tree(path, snap) or units_changed
+                else:
+                    units_changed = (
+                        _restore_file_snapshot(path, snap) or units_changed)
+            except OSError as exc:
+                _logger.warning("не удалось восстановить %s: %s", path, exc)
+        if units_changed:
+            shell.run(["systemctl", "daemon-reload"], check=False)
+        try:
+            _restore_tree(sub_dir, sub_snap)
+        except OSError as exc:
+            _logger.warning("не удалось восстановить %s: %s",
+                            sub_dir, exc)
+        for svc in services:
+            try:
+                if enabled_snap.get(svc):
+                    shell.run(["systemctl", "enable", svc], check=False)
+                else:
+                    shell.run(["systemctl", "disable", svc], check=False)
+                if active_snap.get(svc):
+                    shell.run(["systemctl", "restart", svc], check=False)
+                else:
+                    shell.run(["systemctl", "stop", svc], check=False)
+            except Exception as exc:
+                _logger.warning("не удалось восстановить статус %s: %s",
+                                svc, exc)
+        if state["nginx_reloaded"]:
+            try:
+                shell.run(["systemctl", "reload", "nginx"], check=False)
+            except Exception as exc:
+                _logger.warning("не удалось перезагрузить nginx: %s", exc)
+        raise
 
 
 class MihomoBackend:
@@ -516,9 +759,16 @@ class MihomoBackend:
     def available(self) -> bool:
         return os.path.isfile(self.bin)
 
-    def install(self, version: "str | None" = None) -> None:
+    def install(self, version: "str | None" = None,
+                latest: bool = False) -> None:
         from . import versions
 
+        if latest:
+            try:
+                version = versions.latest_version()
+            except Exception as exc:
+                raise RuntimeError(
+                    f"не удалось узнать последнюю версию mihomo: {exc}") from exc
         shell.run(["groupadd", "-f", "mihomo"], check=False)
         shell.run(["useradd", "-r", "-g", "mihomo", "-s", "/usr/sbin/nologin",
                    "-d", config.MIHOMO_DIR, "mihomo"], check=False)
@@ -549,11 +799,17 @@ class MihomoBackend:
         validate_domain(params.domain)
         validate_url(params.stub)
         validate_grpc_service(params.grpc_service)
-        _xray._norm_path(params.xhttp_path)
+        _xray.validate_public_path(params.xhttp_path, reserved=["/ws"])
         if params.reality_xhttp_path:
-            _xray._norm_path(params.reality_xhttp_path)
+            _xray.validate_public_path(params.reality_xhttp_path,
+                                       reserved=["/ws", "/xhttp"])
         if params.ws_path:
-            _xray._norm_path(params.ws_path)
+            _xray.validate_public_path(params.ws_path, reserved=["/xhttp"])
+        if (params.vless_encryption is not False
+                and not (params.decryption or "").strip()):
+            raise RuntimeError(
+                "mihomo: пустой VLESS decryption "
+                "(используйте --no-vless-enc для отключения)")
         key = keystore.reality_private_key()
         if not key:
             keystore.set("REALITY_PRIVKEY", params.private_key)
@@ -561,34 +817,44 @@ class MihomoBackend:
         keystore.set("SHORT_ID", params.short_id)
         if params.decryption and params.decryption != "none":
             keystore.set("VLESS_DECRYPTION", params.decryption)
+        from vwn.core import tunnel_state
+
         users = users_mod.list_users()
         if not users:
             users = [{"uuid": params.uuid, "label": "default"}]
-        paths = _render_all(params, users)
-        self._validate_one(paths)
+        # Fresh provision игнорирует старые Xray-JSON и ставит маркер listeners.
+        tunnel_state.ensure_listeners_marker()
+        from vwn.modules import privacy
+        privacy._apply_privacy_to_configs()
+        _render_all(params, users, validate=self.validate,
+                    from_state_only=True)
         _render_nginx(params)
+        privacy._apply_privacy_to_configs()
         return self.write_units(include_ws=True)
 
-    def _validate_one(self, paths: dict[str, str]) -> None:
-        """Проверить один YAML: конфиги различаются только listener'ами."""
-        if not paths:
-            return
-        path = paths.get("reality") or next(iter(paths.values()))
-        self.validate(path)
-
     def refresh(self, restart: bool = True) -> None:
-        """Перегенерировать YAML из vwn.conf + Xray-состояния туннелей."""
+        """Перегенерировать YAML из vwn.conf + состояния туннелей."""
+        from vwn.core import tunnel_state
+
+        from vwn.modules import privacy
+        privacy._apply_privacy_to_configs()
+        tunnel_state.migrate_listeners_from_xray()
         users = users_mod.list_users()
         params = _params_from_conf(users)
-        paths = _render_all(params, users)
-        self._validate_one(paths)
+        if not users:
+            users = [{"uuid": params.uuid, "label": "default"}]
+        _render_all(params, users, validate=self.validate)
         _render_nginx(params)
+        privacy._apply_privacy_to_configs()
         if not restart:
             return
         self.restart_services()
 
     def rebuild(self, refresh_ip: bool = False) -> None:
+        from vwn.core import tunnel_state
+
         keystore.repair_reality_pubkey()
+        tunnel_state.migrate_listeners_from_xray()
         self.refresh()
         self.write_units(include_ws=True)
         from vwn.modules import sub
@@ -609,8 +875,7 @@ class MihomoBackend:
                 proto=key, bin=self.bin, config=cfg, home=home,
             )
             path = os.path.join(units_dir, _SERVICE_NAMES[key] + ".service")
-            with open(path, "w", encoding="utf-8") as fh:
-                fh.write(content)
+            write_atomic(path, content, mode=0o644)
             written.append(path)
         for key, svc in _SERVICE_NAMES.items():
             if key in names:
@@ -631,11 +896,13 @@ class MihomoBackend:
         svc = _SERVICE_NAMES.get(proto)
         if not svc:
             raise ValueError(f"Неизвестный протокол: {proto}")
-        shell.run(["systemctl", "stop", svc], check=False)
-        shell.run(["systemctl", "disable", svc], check=False)
-        _add_disabled(proto)
-        self.rebuild(refresh_ip=False)
-        shell.run(["systemctl", "reload", "nginx"], check=False)
+        with _protocol_transaction() as state:
+            shell.run(["systemctl", "stop", svc], check=False)
+            shell.run(["systemctl", "disable", svc], check=False)
+            _add_disabled(proto)
+            self.rebuild(refresh_ip=False)
+            shell.nginx_reload()
+            state["nginx_reloaded"] = True
 
     def enable_protocol(self, proto: str) -> None:
         from vwn.modules.xray import _del_disabled
@@ -643,14 +910,28 @@ class MihomoBackend:
         svc = _SERVICE_NAMES.get(proto)
         if not svc:
             raise ValueError(f"Неизвестный протокол: {proto}")
-        _del_disabled(proto)
-        self.rebuild(refresh_ip=False)
-        shell.nginx_reload()
-        shell.run(["systemctl", "daemon-reload"], check=False)
-        shell.run(["systemctl", "enable", svc], check=False)
-        shell.run(["systemctl", "start", svc], check=False)
-        if not shell.service_active(svc):
-            raise RuntimeError(f"mihomo: сервис {svc} не запустился после включения {proto}")
+        with _protocol_transaction() as state:
+            _del_disabled(proto)
+            self.rebuild(refresh_ip=False)
+            shell.nginx_reload()
+            state["nginx_reloaded"] = True
+            try:
+                from vwn.modules import privacy
+                if privacy.flag_enabled():
+                    targets = list(privacy._services())
+                    if svc not in targets:
+                        targets.append(svc)
+                    for target_svc in targets:
+                        privacy._systemd_output(target_svc, "disable")
+            except Exception as exc:
+                _logger.warning(
+                    "не удалось восстановить privacy drop-in %s: %s", svc, exc)
+            shell.run(["systemctl", "daemon-reload"], check=False)
+            shell.run(["systemctl", "enable", svc], check=False)
+            shell.run(["systemctl", "start", svc], check=False)
+            if not shell.service_active(svc):
+                raise RuntimeError(
+                    f"mihomo: сервис {svc} не запустился после включения {proto}")
 
     def restart_services(self) -> None:
         services = [svc for svc in self.services if shell.service_active(svc)]

@@ -155,8 +155,8 @@ vwn menu   # Reality → Отключить / Включить
 |------|----------|
 | `--psiphon` | Установить Psiphon tunnel |
 | `--psiphon-country` | Страна Psiphon (2 буквы: `DE`, `NL`, `US`) |
-| `--psiphon-warp` | Psiphon поверх WARP (несовместимо с `--no-warp`) |
-| `--no-warp` | Не устанавливать WARP |
+| `--psiphon-warp` | Psiphon поверх WARP: ставит WARP `native` (socks 10808), если WARP нет, проверяет порт и подразумевает `--psiphon`; несовместимо с `--no-warp` |
+| `--no-warp` | Не устанавливать WARP (удаляет существующий WARP) |
 | `--no-vless-enc` | Отключить VLESS Encryption при установке |
 
 
@@ -190,13 +190,13 @@ vwn --version              Показать версию
 vwn install [флаги...]     Установка стека
 vwn status                 Диагностика (сервисы, сертификат, пользователи, подписки)
 vwn menu                   TUI-меню (Rich)
-vwn provision [--domain]   Перегенерация конфигов Xray
+vwn provision --domain <domain>   Перегенерация конфигов ядра (--domain обязателен)
 vwn rebuild               Пересобрать конфиги; на старой установке с WS — переход на gRPC
-vwn qr [--type]            QR-код первого конфига (reality/grpc/xhttp)
+vwn qr --type TYPE        QR-код первого конфига (reality, grpc, xhttp, xhttp-cdn, ws; по умолчанию reality)
 vwn sub rebuild            Пересобрать подписки для всех пользователей
 vwn backup                 Резервное копирование
 vwn restore                Восстановление из бэкапа
-vwn update                 Обновление VWNpy с git (git pull + pip install)
+vwn update                 Обновление VWNpy (wheel из GitHub Releases)
 vwn update-xray            Обновление Xray-core до последней версии
 vwn update-mihomo          Обновление mihomo до последней версии
 vwn update-nginx           Обновление nginx (сборка из исходников nginx.org)
@@ -220,7 +220,7 @@ vwn close-80               Закрыть порт 80 в UFW (хук acme.sh)
 
 | Модуль | Методы |
 |--------|--------|
-| WARP | native (wgcf), amnezia (kernel/userspace), warp-svc |
+| WARP | native (wgcf, socks 10808), amnezia (kernel/userspace, 10809), warp-svc (legacy, 40000); порт Psiphon берётся по `WARP_METHOD` |
 | Psiphon | socks5 прокси |
 | Tor | obfs4 / snowflake / meek_lite, мосты, страны |
 | Relay | vless / vmess / trojan / socks URL |
@@ -248,7 +248,7 @@ vwn close-80               Закрыть порт 80 в UFW (хук acme.sh)
 | `vwn.modules.security` | BBR, Fail2Ban, UFW, CPU Guard, IPv6 |
 | `vwn.modules.privacy` | Privacy mode |
 | `vwn.modules.diag` | Диагностика |
-| `vwn.tui.menu` | Rich TUI (15 подменю) |
+| `vwn.tui.menu` | Rich TUI (9 разделов главного меню, 5 вложенных подменю, 19 экранов действий) |
 
 ## Конфиги и пути
 

@@ -116,16 +116,79 @@ def test_country_code_to_flag():
 # ── get_country_flag ───────────────────────────────────────
 
 def test_get_country_flag_fallback_on_error(monkeypatch):
+    import socket
     import urllib.request
-    def _raise(*a, **kw):
-        raise OSError("mock network error")
-    monkeypatch.setattr(urllib.request, "urlopen", _raise)
+
+    def _forbidden(*a, **kw):
+        raise AssertionError("hot path не должен ходить в сеть/DNS")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _forbidden)
+    monkeypatch.setattr(socket, "getaddrinfo", _forbidden)
 
     flag = users.get_country_flag("")
     assert flag == "\U0001f310"
 
     flag = users.get_country_flag("999.999.999.999")
     assert flag == "\U0001f310"
+
+    # hostname в горячем пути не резолвится
+    flag = users.get_country_flag("relay.example.com")
+    assert flag == "\U0001f310"
+
+
+def test_get_country_flag_uses_local_mmdb_without_network(monkeypatch, tmp_path):
+    import socket
+    import urllib.request
+
+    mmdb = tmp_path / "GeoLite2-Country.mmdb"
+    mmdb.write_bytes(b"")
+    monkeypatch.setattr(users, "MMDB_FILE", str(mmdb))
+
+    class R:
+        stdout = '  "iso_code": "DE"\n'
+        returncode = 0
+
+    calls = []
+
+    def fake_run(cmd, *a, **kw):
+        calls.append(list(cmd))
+        return R()
+
+    monkeypatch.setattr(users.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        urllib.request, "urlopen",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("HTTP в hot path")),
+    )
+    monkeypatch.setattr(
+        socket, "getaddrinfo",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("DNS в hot path")),
+    )
+
+    assert users.get_country_flag("198.51.100.7") == users._country_code_to_flag("DE")
+    assert calls and calls[0][0] == "mmdblookup"
+
+
+def test_country_for_host_timeout_and_error_return_empty(monkeypatch):
+    import socket
+    import threading
+
+    def _fail(*a, **kw):
+        raise OSError("no dns")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _fail)
+    assert users.country_for_host("relay.example.com", timeout=0.1) == ""
+
+    release = threading.Event()
+
+    def _slow(*a, **kw):
+        release.wait(1)
+        return []
+
+    monkeypatch.setattr(socket, "getaddrinfo", _slow)
+    try:
+        assert users.country_for_host("slow.example.com", timeout=0.05) == ""
+    finally:
+        release.set()
 
 
 # ── get_cached_flag ────────────────────────────────────────
@@ -229,7 +292,40 @@ def test_get_active_modes_without_grpc_uses_other_config_no_http(tmp_path, monke
 
 
 def test_get_active_modes_reads_relay_json_not_relay_conf(tmp_path, monkeypatch):
+    import socket
     import urllib.request
+
+    monkeypatch.setattr(config, "XRAY_DIR", str(tmp_path))
+    (tmp_path / "grpc.json").write_text(json.dumps({
+        "routing": {"rules": [
+            {"type": "field", "port": "0-65535", "outboundTag": "relay"},
+        ]}
+    }), encoding="utf-8")
+    (tmp_path / "relay.json").write_text(json.dumps({
+        "host": "198.51.100.7", "port": 443,
+    }), encoding="utf-8")
+    (tmp_path / "relay.conf").write_text("RELAY_HOST=old.example.com\n", encoding="utf-8")
+    monkeypatch.setattr(
+        urllib.request, "urlopen",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("HTTP в hot path")),
+    )
+    monkeypatch.setattr(
+        socket, "getaddrinfo",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("DNS в hot path")),
+    )
+    monkeypatch.setattr(
+        users, "_country_code_for_ip",
+        lambda ip: "DE" if ip == "198.51.100.7" else "",
+    )
+    suffix = users.get_active_modes_suffix()
+    assert "\U0001f309" in suffix
+    assert users._country_code_to_flag("DE") in suffix
+
+
+def test_get_active_modes_relay_uses_cached_country_and_no_dns(tmp_path, monkeypatch):
+    import socket
+    import urllib.request
+
     monkeypatch.setattr(config, "XRAY_DIR", str(tmp_path))
     (tmp_path / "grpc.json").write_text(json.dumps({
         "routing": {"rules": [
@@ -239,28 +335,71 @@ def test_get_active_modes_reads_relay_json_not_relay_conf(tmp_path, monkeypatch)
     (tmp_path / "relay.json").write_text(json.dumps({
         "host": "relay.example.com", "port": 443,
     }), encoding="utf-8")
-    (tmp_path / "relay.conf").write_text("RELAY_HOST=old.example.com\n", encoding="utf-8")
-    urls = []
+    config.vwn_conf_set("RELAY_COUNTRY", "DE")
+    monkeypatch.setattr(
+        urllib.request, "urlopen",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("HTTP в hot path")),
+    )
+    monkeypatch.setattr(
+        socket, "getaddrinfo",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("DNS в hot path")),
+    )
+    suffix = users.get_active_modes_suffix()
+    assert users._country_code_to_flag("DE") in suffix
+    # hostname без кэша не резолвится — только эмодзи без флага
+    config.vwn_conf_del("RELAY_COUNTRY")
 
-    class Resp:
-        def __enter__(self):
-            return self
 
-        def __exit__(self, *a):
-            return False
+def test_get_active_modes_relay_hostname_without_cache_no_flag(tmp_path, monkeypatch):
+    import socket
+    import urllib.request
 
-        def read(self):
-            return b"DE"
-
-    def fake_urlopen(url, timeout=0):
-        urls.append(url)
-        return Resp()
-
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(config, "XRAY_DIR", str(tmp_path))
+    (tmp_path / "grpc.json").write_text(json.dumps({
+        "routing": {"rules": [
+            {"type": "field", "port": "0-65535", "outboundTag": "relay"},
+        ]}
+    }), encoding="utf-8")
+    (tmp_path / "relay.json").write_text(json.dumps({
+        "host": "relay.example.com", "port": 443,
+    }), encoding="utf-8")
+    monkeypatch.setattr(
+        urllib.request, "urlopen",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("HTTP в hot path")),
+    )
+    monkeypatch.setattr(
+        socket, "getaddrinfo",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("DNS в hot path")),
+    )
     suffix = users.get_active_modes_suffix()
     assert "\U0001f309" in suffix
-    assert users._country_code_to_flag("DE") in suffix
-    assert len(urls) == 1 and "relay.example.com" in urls[0]
+    assert len(suffix) == len("\U0001f310 \U0001f309")
+
+
+def test_hot_path_flag_modes_name_and_add_user_no_network(conf, tmp_path, monkeypatch):
+    import socket
+    import urllib.request
+
+    monkeypatch.setattr(
+        urllib.request, "urlopen",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("HTTP в hot path")),
+    )
+    monkeypatch.setattr(
+        socket, "getaddrinfo",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("DNS в hot path")),
+    )
+    monkeypatch.setattr(users, "_VWN_FLAG_CACHE", None)
+    monkeypatch.setattr(users, "apply_users_to_configs", lambda *a, **k: None)
+    # Изолируемся от локальной GeoLite2-базы: на Linux mmdblookup есть и
+    # вернёт страну для SERVER_IP; здесь проверяем fallback без сети.
+    monkeypatch.setattr(users, "_country_code_for_ip", lambda ip: "")
+
+    assert users.get_cached_flag() == "\U0001f310"
+    assert users.get_active_modes_suffix() == ""
+    assert "VL-gRPC" in users.get_config_name("gRPC", "u")
+    added = users.add_user("netuser")
+    assert added["label"] == "netuser"
+    assert (tmp_path / "sub" / f"netuser_{added['token']}.txt").exists()
 
 
 def test_get_config_name_uses_given_flag_modes_without_loading(conf, monkeypatch):
@@ -875,3 +1014,167 @@ def test_rename_legacy_cyrillic_label_to_valid(conf, tmp_path, monkeypatch):
     users._write_lines(users.USERS_FILE, ["uuid-1|Иван|tok"])
     assert users.rename_user(1, "ivan")
     assert users.list_users()[0]["label"] == "ivan"
+
+
+# ── Task 2.6: лимит label, token в путях, транзакции ─────────────
+
+def test_label_length_boundary_64_65_230(conf, tmp_path):
+    users.init_users_file()
+    ok = users.add_user("a" * 64)
+    assert ok["label"] == "a" * 64
+    with pytest.raises(ValueError):
+        users.add_user("b" * 65)
+    with pytest.raises(ValueError):
+        users.add_user("c" * 230)
+    # raw label длиннее 64 отклоняется, даже если safe_label короче
+    with pytest.raises(ValueError):
+        users.add_user(" " + "d" * 64)
+    assert users.users_count() == 2
+    assert not users.rename_user(2, "e" * 65)
+
+
+@pytest.mark.parametrize("bad", ["../../evil", "a/b", "", "tok\n"])
+def test_invalid_token_rejected_in_paths_and_urls(conf, tmp_path, bad):
+    with pytest.raises(ValueError):
+        users.sub_filename("user1", bad)
+    with pytest.raises(ValueError):
+        users.get_sub_url("user1", bad)
+    with pytest.raises(ValueError):
+        users.get_sub_yaml_url("user1", bad)
+    subdir = tmp_path / "sub"
+    subdir.mkdir()
+    keep = subdir / "user1_good.txt"
+    keep.write_text("keep")
+    users._remove_user_sub_files("user1", bad)
+    assert keep.exists()
+    assert not (tmp_path / "evil").exists()
+
+
+def test_remove_user_sub_files_warns_on_bad_token(tmp_path, monkeypatch, caplog):
+    subdir = tmp_path / "sub"
+    subdir.mkdir()
+    keep = subdir / "_good.txt"
+    keep.write_text("keep")
+    monkeypatch.setattr(users, "SUB_DIR", str(subdir))
+    with caplog.at_level("WARNING"):
+        users._remove_user_sub_files("", "../../evil")
+    assert keep.exists()
+    assert "некорректный token" in caplog.text
+
+
+def _prepare_tx_env(conf, tmp_path):
+    xdir = tmp_path / "xray"
+    xdir.mkdir(exist_ok=True)
+    cfg = xdir / "grpc.json"
+    cfg.write_text('{"inbounds": [{"settings": {"clients": []}}]}', encoding="utf-8")
+    users.init_users_file()
+    return cfg
+
+
+def _tx_state(tmp_path, cfg):
+    subdir = tmp_path / "sub"
+    files = {}
+    if subdir.is_dir():
+        files = {p.name: p.read_text(encoding="utf-8") for p in sorted(subdir.iterdir())}
+    return {
+        "conf": (tmp_path / "users.conf").read_text(encoding="utf-8"),
+        "cfg": cfg.read_text(encoding="utf-8"),
+        "sub": files,
+    }
+
+
+def _boom(*args, **kwargs):
+    raise RuntimeError("boom")
+
+
+def test_add_user_rolls_back_on_sub_build_failure(conf, tmp_path, monkeypatch):
+    import vwn.modules.sub as sub_mod
+    cfg = _prepare_tx_env(conf, tmp_path)
+    users.add_user("old")
+    before = _tx_state(tmp_path, cfg)
+    monkeypatch.setattr(sub_mod, "build_user_sub_file", _boom)
+    with pytest.raises(RuntimeError):
+        users.add_user("newuser")
+    assert _tx_state(tmp_path, cfg) == before
+    assert "newuser" not in (tmp_path / "users.conf").read_text(encoding="utf-8")
+
+
+def test_add_user_rolls_back_on_apply_failure(conf, tmp_path, monkeypatch):
+    cfg = _prepare_tx_env(conf, tmp_path)
+    before = _tx_state(tmp_path, cfg)
+    monkeypatch.setattr(users, "apply_users_to_configs", _boom)
+    with pytest.raises(RuntimeError):
+        users.add_user("newuser")
+    assert _tx_state(tmp_path, cfg) == before
+
+
+def test_rename_user_rolls_back_on_sub_build_failure(conf, tmp_path, monkeypatch):
+    import vwn.modules.sub as sub_mod
+    cfg = _prepare_tx_env(conf, tmp_path)
+    users.add_user("oldname")
+    before = _tx_state(tmp_path, cfg)
+    monkeypatch.setattr(sub_mod, "build_user_sub_file", _boom)
+    with pytest.raises(RuntimeError):
+        users.rename_user(2, "newname")
+    assert _tx_state(tmp_path, cfg) == before
+    assert users.list_users()[1]["label"] == "oldname"
+
+
+def test_reissue_token_rolls_back_on_sub_build_failure(conf, tmp_path, monkeypatch):
+    import vwn.modules.sub as sub_mod
+    cfg = _prepare_tx_env(conf, tmp_path)
+    old_token = users.list_users()[0]["token"]
+    before = _tx_state(tmp_path, cfg)
+    monkeypatch.setattr(sub_mod, "build_user_sub_file", _boom)
+    with pytest.raises(RuntimeError):
+        users.reissue_token(1)
+    assert _tx_state(tmp_path, cfg) == before
+    assert users.list_users()[0]["token"] == old_token
+
+
+def test_rekey_user_rolls_back_on_sub_build_failure(conf, tmp_path, monkeypatch):
+    import vwn.modules.sub as sub_mod
+    cfg = _prepare_tx_env(conf, tmp_path)
+    before = _tx_state(tmp_path, cfg)
+    monkeypatch.setattr(sub_mod, "build_user_sub_file", _boom)
+    with pytest.raises(RuntimeError):
+        users.rekey_user(1)
+    assert _tx_state(tmp_path, cfg) == before
+
+
+def test_rekey_user_rolls_back_invalid_legacy_token_and_restarts(
+        conf, tmp_path, monkeypatch):
+    cfg = _prepare_tx_env(conf, tmp_path)
+    users._write_lines(users.USERS_FILE, ["old-uuid|Иван|bad token"])
+    before = _tx_state(tmp_path, cfg)
+    restarts = []
+    monkeypatch.setattr("vwn.cores.refresh.restart_active_services",
+                        lambda: restarts.append(1))
+    with pytest.raises(ValueError):
+        users.rekey_user(1)
+    assert _tx_state(tmp_path, cfg) == before
+    assert users.list_users()[0]["uuid"] == "old-uuid"
+    assert restarts
+
+
+def test_update_uuid_all_rolls_back_users_and_configs(conf, tmp_path, monkeypatch):
+    from vwn.modules import xray
+
+    xdir = tmp_path / "xray"
+    xdir.mkdir(exist_ok=True)
+    cfg = xdir / "grpc.json"
+    cfg.write_text(
+        '{"inbounds": [{"settings": {"clients": []}}]}', encoding="utf-8")
+    users._write_lines(users.USERS_FILE, ["old-uuid|Иван|bad token"])
+    before_users = (tmp_path / "users.conf").read_text(encoding="utf-8")
+    before_cfg = cfg.read_text(encoding="utf-8")
+    before_uuid = config.vwn_conf_get("UUID")
+    restarts = []
+    monkeypatch.setattr("vwn.cores.refresh.restart_active_services",
+                        lambda: restarts.append(1))
+    with pytest.raises(ValueError):
+        xray.update_uuid_all()
+    assert (tmp_path / "users.conf").read_text(encoding="utf-8") == before_users
+    assert cfg.read_text(encoding="utf-8") == before_cfg
+    assert config.vwn_conf_get("UUID") == before_uuid
+    assert restarts

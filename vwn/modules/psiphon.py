@@ -5,6 +5,7 @@ import re
 import time
 
 from vwn.core import config, shell
+from vwn.core.atomic import write_atomic
 from vwn.core.color import console
 from vwn.modules._outbound import add_outbound, read_cfg, remove_outbound
 
@@ -78,6 +79,30 @@ def _bin_url() -> str:
             "psiphon-tunnel-core-x86_64")
 
 
+_WARP_PORTS = {"native": 10808, "amnezia": 10809, "warp-svc": 40000}
+
+
+def _warp_method() -> str:
+    return config.vwn_conf_get("WARP_METHOD") or ""
+
+
+def _warp_port() -> int:
+    """SOCKS-порт WARP по текущему WARP_METHOD (legacy fallback 40000)."""
+    method = _warp_method()
+    if method in _WARP_PORTS:
+        return _WARP_PORTS[method]
+    if method:
+        console.print(
+            f"[yellow]Неизвестный WARP_METHOD={method!r}: использую порт 40000[/]")
+    else:
+        console.print("[yellow]WARP_METHOD не задан: legacy-порт 40000[/]")
+    return 40000
+
+
+def _warp_upstream() -> str:
+    return f"socks5://127.0.0.1:{_warp_port()}"
+
+
 def _write_config(country: str = "", upstream: str = "") -> None:
     if country and not re.fullmatch(r"[A-Z]{2}", country):
         raise ValueError(f"Invalid country code: {country!r}")
@@ -105,10 +130,8 @@ def _write_config(country: str = "", upstream: str = "") -> None:
     }
     if upstream:
         cfg["UpstreamProxyURL"] = upstream
-    with open(CONFIG, "w") as f:
-        json.dump(cfg, f, indent=2)
-    with open(COUNTRY_FILE, "w") as f:
-        f.write(country + "\n")
+    write_atomic(CONFIG, json.dumps(cfg, indent=2), mode=0o644)
+    write_atomic(COUNTRY_FILE, country + "\n", mode=0o644)
 
 
 def _setup_service() -> bool:
@@ -135,8 +158,7 @@ StandardError=append:{LOG_DIR}/psiphon.log
 [Install]
 WantedBy=multi-user.target
 """
-    with open(SERVICE, "w") as f:
-        f.write(unit)
+    write_atomic(SERVICE, unit, mode=0o644)
     shell.run(["systemctl", "daemon-reload"], check=False)
     shell.run(["systemctl", "enable", "psiphon"], check=False)
     shell.run(["systemctl", "restart", "psiphon"], check=False)
@@ -156,9 +178,21 @@ def install(country: str = "", tunnel_mode: str = "plain") -> bool:
         url = _bin_url()
         shell.run(["curl", "-fL", "-o", BIN, url], timeout=120, check=True)
         shell.run(["chmod", "+x", BIN], check=True)
-    upstream = "socks5://127.0.0.1:40000" if tunnel_mode == "warp" else ""
-    with open(MODE_FILE, "w") as f:
-        f.write(tunnel_mode)
+    upstream = ""
+    if tunnel_mode == "warp":
+        if (config.vwn_conf_get("WARP_STOPPED") or "") == "1":
+            console.print(
+                "[yellow]WARP остановлен — сначала запустите WARP, "
+                "Psiphon не установлен[/]")
+            return False
+        port = _warp_port()
+        if _warp_method() and not shell.port_listening(port):
+            console.print(
+                f"[yellow]WARP не готов: порт 127.0.0.1:{port} не слушает — "
+                "Psiphon не установлен[/]")
+            return False
+        upstream = f"socks5://127.0.0.1:{port}"
+    write_atomic(MODE_FILE, tunnel_mode, mode=0o644)
     _write_config(country, upstream)
     if not _setup_service():
         return False
@@ -178,7 +212,12 @@ def change_country(country: str) -> None:
     if os.path.isfile(MODE_FILE):
         with open(MODE_FILE) as f:
             mode = f.read().strip() or "plain"
-    upstream = "socks5://127.0.0.1:40000" if mode == "warp" else ""
+    if mode == "warp" and (config.vwn_conf_get("WARP_STOPPED") or "") == "1":
+        console.print(
+            "[yellow]WARP остановлен — сначала запустите WARP (warp start), "
+            "затем меняйте страну Psiphon[/]")
+        return False
+    upstream = _warp_upstream() if mode == "warp" else ""
     _write_config(country, upstream)
     shell.run(["systemctl", "restart", "psiphon"], check=False)
 
@@ -223,8 +262,9 @@ def reapply_routing() -> None:
     from vwn.core import config as _cfg
     from vwn.core.atomic import write_atomic
     from vwn.modules._outbound import _paths, add_outbound, has_outbound, is_installed
-    from vwn.modules.tunnels import insert_before_catchall
+    from vwn.modules.tunnels import insert_before_catchall, normalize_tunnel_conflicts
     from vwn.modules._domains import list_domains as _ld
+    normalize_tunnel_conflicts()
     mode = _cfg.vwn_conf_get("PSIPHON_TUNNEL_MODE") or ""
     if not (os.path.isfile(BIN) or is_installed(TAG)):
         return

@@ -95,26 +95,44 @@ def core_rollback():
     import re
     import shutil
     import subprocess
-    from vwn.core import config
+    import tempfile
+    from vwn.core import config, shell
     from vwn.cores import registry, versions
 
     backend = registry.get_core()
-    if backend.name == "mihomo":
-        version = versions.rollback_mihomo()
-        click.echo(f"mihomo откатан на {version}")
-    else:
-        old = backend.bin + ".old"
-        if not os.path.isfile(old):
-            raise click.ClickException("xray.old не найден — откатывать нечего")
-        shutil.copy2(old, backend.bin)
-        os.chmod(backend.bin, 0o755)
-        r = subprocess.run([backend.bin, "version"], capture_output=True, text=True)
-        match = re.search(r"Xray\s+v?([0-9][^\s]*)", r.stdout + r.stderr)
-        if match:
-            config.vwn_conf_set("XRAY_VERSION", match.group(1))
-        click.echo("Xray откатан на предыдущий бинарь")
-    for svc in registry.active_services(backend):
-        subprocess.run(["systemctl", "restart", svc], check=False)
+    active = [svc for svc in registry.active_services(backend)
+              if shell.service_active(svc)]
+    for svc in active:
+        shell.run(["systemctl", "stop", svc], check=False)
+    try:
+        if backend.name == "mihomo":
+            version = versions.rollback_mihomo()
+            click.echo(f"mihomo откатан на {version}")
+        else:
+            old = backend.bin + ".old"
+            if not os.path.isfile(old):
+                raise RuntimeError("xray.old не найден — откатывать нечего")
+            fd, tmp = tempfile.mkstemp(prefix="xray.",
+                                       dir=os.path.dirname(backend.bin))
+            try:
+                with open(old, "rb") as src, os.fdopen(fd, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                os.chmod(tmp, 0o755)
+                os.replace(tmp, backend.bin)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            r = subprocess.run([backend.bin, "version"],
+                               capture_output=True, text=True)
+            match = re.search(r"Xray\s+v?([0-9][^\s]*)", r.stdout + r.stderr)
+            if match:
+                config.vwn_conf_set("XRAY_VERSION", match.group(1))
+            click.echo("Xray откатан на предыдущий бинарь")
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    finally:
+        for svc in active:
+            shell.run(["systemctl", "start", svc], check=False)
 
 
 @core.command("recover")
@@ -140,15 +158,28 @@ def core_update(version, check):
         if backend.name == "mihomo":
             from vwn.cores import versions
             click.echo(f"Установлена: {versions.current_version()}")
-            click.echo(f"Latest:      {versions.latest_version()}")
+            if version:
+                click.echo(f"Latest:      {version}")
+            else:
+                try:
+                    latest = versions.latest_version()
+                except (RuntimeError, OSError, ValueError, KeyError) as exc:
+                    raise click.ClickException(
+                        f"не удалось узнать последнюю версию mihomo: {exc}") from exc
+                click.echo(f"Latest:      {latest}")
         else:
             from vwn.core import config
             click.echo(f"Установлена: {config.vwn_conf_get('XRAY_VERSION') or 'неизвестна'}")
         return
     try:
-        backend.install(version)
+        if backend.name == "mihomo":
+            backend.install(version, latest=version is None)
+        else:
+            backend.install(version)
     except (RuntimeError, OSError, subprocess.CalledProcessError) as exc:
         raise click.ClickException(str(exc)) from exc
+    if backend.name == "mihomo":
+        backend.restart_services()
     click.echo(f"Ядро {backend.name} установлено.")
 
 
@@ -229,11 +260,13 @@ def provision(domain, stub, xhttp_mode):
     import subprocess
     from vwn.core import config as vwn_cfg
     from vwn.install import InstallOptions, _provision_core
+    provisioned = False
     try:
         _provision_core(InstallOptions(
             domain=domain, stub=stub, core=vwn_cfg.core_name(),
             xhttp_mode=xhttp_mode, preserve_existing=True,
         ))
+        provisioned = True
         from vwn.modules.sub import rebuild_all_sub_files
         rebuild_all_sub_files()
         from vwn.core import shell
@@ -241,6 +274,14 @@ def provision(domain, stub, xhttp_mode):
         shell.nginx_reload()
         refresh.restart_active_services()
     except (RuntimeError, ValueError, OSError, subprocess.CalledProcessError) as exc:
+        if provisioned:
+            try:
+                from vwn.cores import refresh
+                refresh.restart_active_services()
+            except Exception as restart_exc:
+                click.echo(
+                    f"warn: не удалось запустить сервисы ядра после ошибки provision: {restart_exc}",
+                    err=True)
         raise click.ClickException(str(exc)) from exc
     click.echo("Конфиги записаны.")
 
@@ -264,8 +305,13 @@ def rebuild():
         click.echo(f"Ошибка: {exc}", err=True)
         sys.exit(1)
     subprocess.run(["systemctl", "daemon-reload"], check=False)
-    for svc in list(registry.active_services(backend)) + [config.NGINX_SERVICE]:
-        subprocess.run(["systemctl", "restart", svc], check=False)
+    if backend.name == "mihomo":
+        # MihomoBackend.rebuild() уже перезапустил активные сервисы mihomo.
+        subprocess.run(["nginx", "-t"], check=False)
+        subprocess.run(["systemctl", "reload", config.NGINX_SERVICE], check=False)
+    else:
+        for svc in list(registry.active_services(backend)) + [config.NGINX_SERVICE]:
+            subprocess.run(["systemctl", "restart", svc], check=False)
     click.echo("Конфиги пересобраны." + (" Переход WS → gRPC выполнен; "
                "новые ссылки — в подписках (старые WS-ссылки перестали работать)."
                if was_ws else ""))
@@ -280,7 +326,10 @@ def sub():
 def sub_rebuild():
     """Пересобрать подписки из vwn.conf."""
     from vwn.modules.sub import rebuild_all_sub_files, SUB_DIR
-    count = rebuild_all_sub_files(refresh_ip=True)
+    try:
+        count = rebuild_all_sub_files(refresh_ip=True, strict=True)
+    except RuntimeError as exc:
+        raise click.ClickException(str(exc)) from exc
     click.echo(f"Подписки пересобраны: {count} пользователей в {SUB_DIR}")
 
 
@@ -311,28 +360,45 @@ def sub_xhttp_direct(action):
 @cli.command()
 def update():
     """Обновить VWNpy из GitHub Releases (скачать wheel)."""
-    import glob, os, shutil, subprocess, sys, tempfile, zipfile
-    from urllib.request import urlretrieve
+    import glob
+    import os
+    import shutil
+    import subprocess
+    import sys
+    import tempfile
+    import zipfile
+    from urllib.request import urlopen
 
     REPO = "https://github.com/HnDK0/VWNpy"
     tmpdir = tempfile.mkdtemp()
     try:
         click.echo("Скачивание обновления...")
-        urlretrieve(f"{REPO}/releases/latest/download/vwnpy-wheel.zip",
-                    os.path.join(tmpdir, "wheel.zip"))
+        try:
+            with urlopen(f"{REPO}/releases/latest/download/vwnpy-wheel.zip",
+                         timeout=60) as resp, \
+                    open(os.path.join(tmpdir, "wheel.zip"), "wb") as fh:
+                shutil.copyfileobj(resp, fh)
+        except OSError as exc:
+            raise click.ClickException(f"Ошибка скачивания: {exc}") from exc
         wheel_dir = os.path.join(tmpdir, "wheel")
-        with zipfile.ZipFile(os.path.join(tmpdir, "wheel.zip")) as zf:
-            zf.extractall(wheel_dir)
+        try:
+            with zipfile.ZipFile(os.path.join(tmpdir, "wheel.zip")) as zf:
+                zf.extractall(wheel_dir)
+        except (zipfile.BadZipFile, OSError) as exc:
+            raise click.ClickException(
+                f"Ошибка архива обновления: {exc}") from exc
         whls = glob.glob(os.path.join(wheel_dir, "*.whl"))
         if not whls:
-            click.echo("Ошибка: wheel не найден в архиве", err=True)
-            return
+            raise click.ClickException("wheel не найден в архиве")
         r = subprocess.run([sys.executable, "-m", "pip", "install",
                             "--force-reinstall", whls[0]],
                            capture_output=True, text=True)
-        if r.returncode == 0:
-            click.echo("Готово. vwnpy обновлена.")
-            # свежий процесс: этот ещё держит старые модули в памяти
+        if r.returncode != 0:
+            raise click.ClickException(
+                f"pip install ошибка: {r.stderr.strip()}")
+        click.echo("Готово. vwnpy обновлена.")
+        # свежий процесс: этот ещё держит старые модули в памяти
+        try:
             chk = subprocess.run(
                 [sys.executable, "-c",
                  "from vwn.modules.xray import legacy_ws_present;"
@@ -342,10 +408,12 @@ def update():
                 click.echo("Сервер ещё на WebSocket. Выполните «vwn rebuild» — "
                            "переход на gRPC (UUID и ключи сохранятся, ссылки в "
                            "подписках обновятся).")
-        else:
-            click.echo(f"pip install ошибка: {r.stderr.strip()}", err=True)
+        except OSError:
+            pass
+    except click.ClickException:
+        raise
     except Exception as exc:
-        click.echo(f"Ошибка обновления: {exc}", err=True)
+        raise click.ClickException(f"Ошибка обновления: {exc}") from exc
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -372,11 +440,17 @@ def update_mihomo(version, check):
     from vwn.core import config as vwn_cfg
     from vwn.cores import registry, versions
 
-    latest = versions.latest_version()
+    latest = None
+    if not version:
+        try:
+            latest = versions.latest_version()
+        except (RuntimeError, OSError, ValueError, KeyError) as exc:
+            raise click.ClickException(
+                f"не удалось узнать последнюю версию mihomo: {exc}") from exc
     target = version or latest
     if check:
         click.echo(f"Установлена: {versions.current_version()}")
-        click.echo(f"Latest:      {latest}")
+        click.echo(f"Latest:      {latest or target}")
         return
     click.echo(f"Обновление mihomo: {versions.current_version()} → {target}")
     try:
@@ -460,12 +534,8 @@ def open_80():
 @cli.command(name="close-80")
 def close_80():
     """Закрыть порт 80 в UFW (хук acme.sh)."""
-    from vwn.core import shell
-    out = shell.run(["ufw", "status", "numbered"], check=False, capture=True).stdout or ""
-    for line in out.splitlines():
-        if "ACME temp" in line:
-            num = line.split("[")[1].split("]")[0]
-            shell.run(["ufw", "--force", "delete", num], check=False)
+    from vwn.modules.security import _ufw_delete_commented
+    _ufw_delete_commented(80, "tcp", "ACME temp")
 
 
 @cli.group(name="vless-enc")

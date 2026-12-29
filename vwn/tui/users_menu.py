@@ -116,7 +116,8 @@ def manage_users() -> None:
         wait_key()
 
     def rebuild_subs() -> None:
-        run_task("Пересборка подписок", rebuild_all_sub_files)
+        run_task("Пересборка подписок",
+                 lambda: rebuild_all_sub_files(strict=True))
         wait_key()
 
     def build() -> list[tuple[str, Callable[[], object]]]:

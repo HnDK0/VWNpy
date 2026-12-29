@@ -42,6 +42,9 @@ def validate_grpc_service(value: str) -> str:
     if not GRPC_SERVICE_RE.fullmatch(name):
         raise ValueError(
             f"Некорректный serviceName: {value!r} (латиница, цифры, _ . -; до 64 символов)")
+    if "/sub".startswith("/" + name):
+        raise ValueError(
+            f"serviceName {name!r} конфликтует с зарезервированным /sub")
     return name
 
 

@@ -125,9 +125,13 @@ def manage_reality() -> None:
             wait_key()
             return
         domain = input(f"  Новый домен (SNI) [{info['sni']}]: ").strip()
-        if domain:
-            run_task("Смена домена", lambda: update_domain(domain))
-            wait_key()
+        if not domain:
+            return
+        if confirm(f"Перевыпустить SSL для нового домена {domain}? "
+                   "(рекомендуется до смены домена)"):
+            _renew_ssl_flow(domain)
+        run_task("Смена домена", lambda: update_domain(domain))
+        wait_key()
 
     def change_transport() -> None:
         info, disabled = state()

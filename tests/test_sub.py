@@ -333,6 +333,8 @@ def test_html_ws_host_has_no_fragment(conf, tmp_path):
 
 
 def test_rebuild_all_sub_files_refreshes_ip_and_flag(conf, tmp_path, monkeypatch):
+    import socket
+    import urllib.request
     from vwn.core import system
     from vwn.modules import users
 
@@ -340,6 +342,14 @@ def test_rebuild_all_sub_files_refreshes_ip_and_flag(conf, tmp_path, monkeypatch
     config.vwn_conf_set("SERVER_IP", "1.1.1.1")
     monkeypatch.setattr(system, "get_server_ip", lambda: "2.2.2.2")
     monkeypatch.setattr(users, "get_country_flag", lambda ip: f"flag:{ip}")
+    monkeypatch.setattr(
+        urllib.request, "urlopen",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("HTTP в hot path")),
+    )
+    monkeypatch.setattr(
+        socket, "getaddrinfo",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("DNS в hot path")),
+    )
     users_file = tmp_path / "users.conf"
     users_file.write_text("uuid-1|user|token\n", encoding="utf-8")
     monkeypatch.setattr(users, "USERS_FILE", str(users_file))
@@ -454,3 +464,223 @@ def test_write_sub_map_allows_empty_label(tmp_path):
     path = sub.write_sub_map(str(tmp_path))
     content = open(path).read()
     assert "[A-Za-z0-9_-]*)_" in content
+
+
+# ── Task 2.6: token/safe_label в путях подписок ────────────────────
+
+@pytest.mark.parametrize("bad", ["../../evil", "a/b", "", "tok\n"])
+def test_invalid_token_never_creates_files_outside_subdir(tmp_path, bad):
+    out = tmp_path / "sub"
+    with pytest.raises(ValueError):
+        sub.sub_filename("user1", bad)
+    with pytest.raises(ValueError):
+        sub.html_filename("user1", bad)
+    with pytest.raises(ValueError):
+        sub.write_sub_file(str(out), "user1", bad, ["vless://x"])
+    with pytest.raises(ValueError):
+        sub.write_sub_yaml(str(out), "user1", bad, [])
+    with pytest.raises(ValueError):
+        sub.build_user_sub_file("u", "user1", bad, "vpn.example.com", "1.2.3.4",
+                                output_dir=str(out))
+    assert not out.exists()
+    assert not (tmp_path / "evil").exists()
+
+
+def test_rebuild_skips_invalid_legacy_tokens_and_keeps_dummy_uuids(
+        conf, tmp_path, monkeypatch, capsys):
+    from vwn.modules import users
+
+    users_file = tmp_path / "users.conf"
+    users_file.write_text(
+        "u|good|tok1\n"
+        "uuid-1|good2|tok2\n"
+        "uuid-2|bad|../../evil\n"
+        "uuid-3|slash|a/b\n"
+        "uuid-4|empty|\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(users, "USERS_FILE", str(users_file))
+    monkeypatch.setattr(users, "get_cached_flag", lambda *a, **k: "FL")
+    monkeypatch.setattr(users, "get_active_modes_suffix", lambda: "")
+    sub_dir = tmp_path / "sub"
+    count = sub.rebuild_all_sub_files(output_dir=str(sub_dir))
+    assert count == 2
+    for label, tok in (("good", "tok1"), ("good2", "tok2")):
+        assert (sub_dir / f"{label}_{tok}.txt").exists()
+        assert (sub_dir / f"{label}_{tok}.yaml").exists()
+        assert (sub_dir / f"{label}_{tok}.html").exists()
+    assert "evil" not in " ".join(os.listdir(tmp_path))
+    assert "пропущен" in capsys.readouterr().err
+
+
+# ── Task 3.5: hot path флагов/подписок без сети/DNS ─────────────────
+
+def test_hot_path_qr_rebuild_and_sub_file_no_network(conf, tmp_path, monkeypatch):
+    import socket
+    import urllib.request
+    from vwn.modules import users as users_mod
+
+    monkeypatch.setattr(
+        urllib.request, "urlopen",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("HTTP в hot path")),
+    )
+    monkeypatch.setattr(
+        socket, "getaddrinfo",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("DNS в hot path")),
+    )
+    users_file = tmp_path / "users.conf"
+    users_file.write_text("uuid-1|u1|tok1\n", encoding="utf-8")
+    monkeypatch.setattr(users_mod, "USERS_FILE", str(users_file))
+    sub_dir = tmp_path / "sub"
+    count = sub.rebuild_all_sub_files(output_dir=str(sub_dir))
+    assert count == 1
+    url = sub.build_qr_url("reality")
+    assert url.startswith("vless://")
+    sub.build_user_sub_file(
+        "uuid-1", "u2", "tok2", "vpn.example.com", "1.2.3.4",
+        output_dir=str(sub_dir),
+    )
+    assert (sub_dir / "u2_tok2.txt").exists()
+
+
+# ── Task 2.3: безопасный YAML и валидация DOMAIN ───────────────────
+
+def test_yaml_str_escapes_control_characters():
+    for s in ("a\nb", "a\rb", "a\tb", "a\x00b", 'a"b', "a: b", "#x"):
+        out = sub._yaml_str(s)
+        assert out.startswith('"') and out.endswith('"')
+        assert "\n" not in out and "\r" not in out
+        assert "\t" not in out and "\x00" not in out
+
+
+def test_generate_mihomo_yaml_escapes_control_in_all_fields():
+    evil = "x\n  server: evil.com"
+    proxies = [{
+        "name": evil, "type": "vless", "server": evil, "port": 443,
+        "uuid": evil, "udp": True, "flow": evil, "encryption": evil,
+        "tls": True, "servername": evil, "client-fingerprint": evil,
+        "network": "ws", "ws-opts": {"path": evil, "headers": {"Host": evil}},
+    }]
+    y = sub.generate_mihomo_yaml(proxies)
+    assert "\n  server: evil.com" not in y
+    lines = y.splitlines()
+    assert sum(1 for line in lines if line.startswith("    server:")) == 1
+    assert sum(1 for line in lines if line.startswith("    servername:")) == 1
+    assert "\\n" in y
+
+
+def test_build_user_sub_file_legacy_invalid_domain_falls_back(
+        conf, tmp_path, monkeypatch):
+    from vwn.modules import users
+    monkeypatch.setattr(users, "get_cached_flag", lambda *a, **k: "")
+    config.vwn_conf_set("DOMAIN", "bad domain\n")
+    out = tmp_path / "sub"
+    sub.build_user_sub_file(
+        "550e8400-e29b-41d4-a716-446655440000", "user1", "TOKEN1",
+        "bad domain\n", "1.2.3.4", output_dir=str(out),
+    )
+    assert config.vwn_conf_get("DOMAIN") == "example.com"
+    html = (out / "user1_TOKEN1.html").read_text(encoding="utf-8")
+    assert "https://example.com/sub/user1_TOKEN1" in html
+    yaml_text = (out / "user1_TOKEN1.yaml").read_text(encoding="utf-8")
+    assert 'servername: "example.com"' in yaml_text
+
+
+def test_build_user_sub_file_rejects_explicit_bad_domain(conf, tmp_path):
+    with pytest.raises(ValueError):
+        sub.build_user_sub_file(
+            "550e8400-e29b-41d4-a716-446655440000", "user1", "TOKEN1",
+            "bad domain", "1.2.3.4", output_dir=str(tmp_path / "sub"),
+        )
+
+
+def test_rebuild_all_sub_files_invalid_domain_falls_back(
+        conf, tmp_path, monkeypatch):
+    from vwn.modules import users
+    users_file = tmp_path / "users.conf"
+    users_file.write_text("uuid-1|user|tok\n", encoding="utf-8")
+    monkeypatch.setattr(users, "USERS_FILE", str(users_file))
+    monkeypatch.setattr(users, "get_cached_flag", lambda *a, **k: "")
+    config.vwn_conf_set("DOMAIN", "bad domain\n")
+    out = tmp_path / "sub"
+    count = sub.rebuild_all_sub_files(output_dir=str(out))
+    assert count == 1
+    assert config.vwn_conf_get("DOMAIN") == "example.com"
+    html = (out / "user_tok.html").read_text(encoding="utf-8")
+    assert "https://example.com/sub/user_tok" in html
+    yaml_text = (out / "user_tok.yaml").read_text(encoding="utf-8")
+    assert 'servername: "example.com"' in yaml_text
+
+
+# ── Task 3.10: strict-контракт rebuild_all_sub_files ───────────────
+
+def test_rebuild_all_sub_files_nonstrict_missing_server_ip_returns_zero(
+        conf, tmp_path, monkeypatch, capsys):
+    from vwn.modules import users
+    config.vwn_conf_del("SERVER_IP")
+    users_file = tmp_path / "users.conf"
+    users_file.write_text("uuid-1|user|tok\n", encoding="utf-8")
+    monkeypatch.setattr(users, "USERS_FILE", str(users_file))
+    count = sub.rebuild_all_sub_files(output_dir=str(tmp_path / "sub"))
+    assert count == 0
+    assert "SERVER_IP" in capsys.readouterr().err
+
+
+def test_rebuild_all_sub_files_strict_requires_domain_and_server_ip(
+        conf, tmp_path, monkeypatch):
+    from vwn.modules import users
+    users_file = tmp_path / "users.conf"
+    users_file.write_text("uuid-1|user|tok\n", encoding="utf-8")
+    monkeypatch.setattr(users, "USERS_FILE", str(users_file))
+    config.vwn_conf_del("SERVER_IP")
+    with pytest.raises(RuntimeError, match="SERVER_IP"):
+        sub.rebuild_all_sub_files(output_dir=str(tmp_path / "sub"), strict=True)
+    config.vwn_conf_set("SERVER_IP", "1.2.3.4")
+    config.vwn_conf_del("DOMAIN")
+    with pytest.raises(RuntimeError, match="DOMAIN"):
+        sub.rebuild_all_sub_files(output_dir=str(tmp_path / "sub"), strict=True)
+
+
+def test_rebuild_all_sub_files_strict_missing_users_conf_does_not_create(
+        conf, tmp_path, monkeypatch):
+    from vwn.modules import users
+    users_file = tmp_path / "users.conf"
+    assert not users_file.exists()
+    monkeypatch.setattr(users, "USERS_FILE", str(users_file))
+    called = []
+    monkeypatch.setattr(users, "init_users_file", lambda: called.append(1))
+    with pytest.raises(RuntimeError, match="users.conf"):
+        sub.rebuild_all_sub_files(output_dir=str(tmp_path / "sub"), strict=True)
+    assert called == []
+    assert not users_file.exists()
+    assert not (tmp_path / "sub").exists()
+
+
+def test_rebuild_all_sub_files_strict_empty_users_is_success(
+        conf, tmp_path, monkeypatch, caplog):
+    from vwn.modules import users
+    users_file = tmp_path / "users.conf"
+    users_file.write_text("", encoding="utf-8")
+    monkeypatch.setattr(users, "USERS_FILE", str(users_file))
+    with caplog.at_level("WARNING"):
+        count = sub.rebuild_all_sub_files(
+            output_dir=str(tmp_path / "sub"), strict=True)
+    assert count == 0
+    assert "пользовател" in caplog.text
+
+
+def test_cli_sub_rebuild_strict_error_is_click_exception(
+        conf, tmp_path, monkeypatch):
+    from click.testing import CliRunner
+    from vwn import cli as vcli
+    from vwn.core import system
+    from vwn.modules import users
+    users_file = tmp_path / "users.conf"
+    users_file.write_text("uuid-1|user|tok\n", encoding="utf-8")
+    monkeypatch.setattr(users, "USERS_FILE", str(users_file))
+    monkeypatch.setattr(system, "get_server_ip", lambda: "UNKNOWN")
+    config.vwn_conf_del("SERVER_IP")
+    r = CliRunner().invoke(vcli.cli, ["sub", "rebuild"])
+    assert r.exit_code != 0
+    assert "SERVER_IP" in r.output
+    assert "Traceback" not in r.output

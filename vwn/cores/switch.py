@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import subprocess
 import time
 
 from vwn.core import config, shell
+from vwn.core.atomic import write_atomic
 
 from . import keystore, refresh, registry
+
+_logger = logging.getLogger(__name__)
 
 _PENDING = "CORE_SWITCH_PENDING"
 _FROM = "CORE_SWITCH_FROM"
@@ -98,53 +102,88 @@ def _port_listening(port: int) -> bool:
     return shell.port_listening(port, timeout=0.25)
 
 
-def _reality_tls_ok() -> bool:
+def _reality_tls_ok() -> "bool | None":
     domain = config.vwn_conf_get("DOMAIN")
     if not domain:
-        return True
+        _logger.info("reality TLS probe skipped: DOMAIN не задан")
+        return None
     port = _port_for("reality") or config.REALITY_PUBLIC_PORT
-    r = shell.run(
-        ["openssl", "s_client", "-connect", f"127.0.0.1:{port}",
-         "-servername", domain, "-tls1_3", "-brief"],
-        capture=True, check=False, timeout=10,
-        stdin=subprocess.DEVNULL,
-    )
-    return True if r is None or r.returncode == 127 else r.returncode == 0
+    try:
+        r = shell.run(
+            ["openssl", "s_client", "-connect", f"127.0.0.1:{port}",
+             "-servername", domain, "-tls1_3", "-brief"],
+            capture=True, check=False, timeout=10,
+            stdin=subprocess.DEVNULL,
+        )
+    except FileNotFoundError as exc:
+        _logger.warning("reality TLS probe skipped: openssl недоступен (%s)", exc)
+        return None
+    if r is None or r.returncode == 127:
+        _logger.warning("reality TLS probe skipped: openssl недоступен")
+        return None
+    return r.returncode == 0
 
 
-def _transport_ok() -> bool:
-    """Проверить nginx→core для gRPC/XHTTP без полного VLESS-клиента."""
+def _transport_ok() -> "bool | None":
+    """Проверить nginx→core для gRPC/XHTTP без полного VLESS-клиента.
+
+    None — проверка пропущена (VE уже защищает канал, curl недоступен или
+    нечего проверять); False — подтверждённая неисправность.
+    """
     if (config.vwn_conf_get("VLESS_DECRYPTION") or "none") != "none":
-        return True
+        _logger.info("transport probe skipped: VLESS Encryption включён")
+        return None
     domain = config.vwn_conf_get("DOMAIN") or ""
     if not domain:
-        return True
+        _logger.info("transport probe skipped: DOMAIN не задан")
+        return None
     disabled = _disabled_protocols()
     port = 443 if "reality" in disabled else config.NGINX_LOOPBACK_PORT
     resolve = f"{domain}:{port}:127.0.0.1"
 
-    def code(args: list[str]) -> str:
-        r = shell.run(
-            ["curl", "-sk", "-o", "/dev/null", "-m", "8", "-w", "%{http_code}",
-             "--resolve", resolve, *args],
-            capture=True, check=False, timeout=12,
-        )
+    def code(args: list[str]) -> "str | None":
+        try:
+            r = shell.run(
+                ["curl", "-sk", "-o", "/dev/null", "-m", "8", "-w", "%{http_code}",
+                 "--resolve", resolve, *args],
+                capture=True, check=False, timeout=12,
+            )
+        except FileNotFoundError as exc:
+            _logger.warning("transport probe skipped: curl недоступен (%s)", exc)
+            return None
         if r is None or r.returncode == 127:
-            return "200"
+            _logger.warning("transport probe skipped: curl недоступен")
+            return None
         return (r.stdout or "").strip()
 
+    checked = False
     svc = config.vwn_conf_get("GRPC_SERVICE") or ""
     if "grpc" not in disabled and svc:
         c = code(["--http2", "-X", "POST", "-H", "content-type: application/grpc",
                   "--data-binary", "", f"https://{domain}:{port}/{svc}/Tun"])
+        if c is None:
+            return None
+        checked = True
         if c != "200":
             return False
 
     path = config.vwn_conf_get("XHTTP_PATH") or ""
     if "xhttp" not in disabled and path:
-        c = code(["--http2", f"https://{domain}:{port}{path}/"])
-        if c in ("", "000", "502", "503", "504"):
-            return False
+        for attempt in range(2):
+            c = code(["--http2", f"https://{domain}:{port}{path}/"])
+            if c is None:
+                return None
+            if c in ("", "000"):
+                if attempt == 0:
+                    continue
+                return False
+            checked = True
+            if c in ("502", "503", "504"):
+                return False
+            break
+    if not checked:
+        _logger.info("transport probe skipped: нечего проверять")
+        return None
     return True
 
 
@@ -178,10 +217,18 @@ def _healthy(services: tuple[str, ...]) -> list[str]:
             failed.append(svc)
     if not failed and "reality" not in _disabled_protocols():
         reality = [svc for svc in services if svc.endswith("-reality")]
-        if reality and not _reality_tls_ok():
-            failed.extend(reality)
-    if not failed and not _transport_ok():
-        failed.append("transport")
+        if reality:
+            tls = _reality_tls_ok()
+            if tls is False:
+                failed.extend(reality)
+            elif tls is None:
+                _logger.info("health-gate: reality TLS probe skipped")
+    if not failed:
+        transport = _transport_ok()
+        if transport is False:
+            failed.append("transport")
+        elif transport is None:
+            _logger.info("health-gate: transport probe skipped")
     return failed
 
 
@@ -211,10 +258,16 @@ def _backup_core(old) -> None:
                         time.strftime("%Y%m%d-%H%M%S") + "-" + old.name)
     try:
         os.makedirs(dest, exist_ok=True)
-        for name in getattr(old, "config_files", ()):
-            src = os.path.join(getattr(old, "config_dir", ""), name)
-            if os.path.isfile(src):
-                shutil.copy2(src, dest)
+        if getattr(old, "name", "") == "mihomo":
+            for key in ("reality", "grpc", "xhttp", "ws"):
+                src = os.path.join(config.MIHOMO_DIR, key, f"{key}.yaml")
+                if os.path.isfile(src):
+                    shutil.copy2(src, dest)
+        else:
+            for name in getattr(old, "config_files", ()):
+                src = os.path.join(getattr(old, "config_dir", ""), name)
+                if os.path.isfile(src):
+                    shutil.copy2(src, dest)
         conf = config.vwn_conf_path()
         if os.path.isfile(conf):
             shutil.copy2(conf, dest)
@@ -240,8 +293,7 @@ def ensure_guard_unit() -> None:
             current = None
         if current == unit:
             return
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(unit)
+        write_atomic(path, unit, mode=0o644)
     except OSError:
         return
     _units_reload()
@@ -260,8 +312,7 @@ def _restore_nginx_conf(old: "str | None") -> None:
     if old is None:
         return
     try:
-        with open(config.NGINX_LOOPBACK_CONF, "w", encoding="utf-8") as fh:
-            fh.write(old)
+        write_atomic(config.NGINX_LOOPBACK_CONF, old, mode=0o644)
     except OSError as exc:
         from vwn.core.color import _err
 
@@ -283,9 +334,15 @@ def _restart_nginx(backup: "str | None" = None) -> None:
     shell.run(["systemctl", "restart", config.NGINX_SERVICE], check=False)
 
 
+def _apply_privacy_configs() -> None:
+    from vwn.modules import privacy
+    privacy._apply_privacy_to_configs()
+
+
 def _restore_old(old) -> None:
     config.vwn_conf_set("CORE", old.name)
     old.rebuild(refresh_ip=False)
+    _apply_privacy_configs()
     _units_reload()
     active = _active_services(old)
     _enable_services(active)
@@ -328,6 +385,7 @@ def switch_to(name: str) -> None:
     old = registry.get_core()
     if target.name == old.name:
         target.rebuild(refresh_ip=True)
+        _apply_privacy_configs()
         shell.nginx_reload()
         if target.name != "mihomo":
             # MihomoBackend.rebuild уже перезапускает активные сервисы
@@ -359,6 +417,7 @@ def switch_to(name: str) -> None:
         config.vwn_conf_set("CORE", target.name)
         before = _snapshot_keys()
         target.rebuild(refresh_ip=False)
+        _apply_privacy_configs()
         target.write_units()
         _units_reload()
         if _keys_changed(before):

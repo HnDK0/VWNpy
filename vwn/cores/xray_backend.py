@@ -65,7 +65,8 @@ class XrayBackend:
         if include_ws is None:
             ws_present = os.path.isfile(os.path.join(self.config_dir, "ws.json"))
             include_ws = ws_present and "ws" not in get_disabled_protocols()
-        return xray.write_xray_units(include_ws=include_ws)
+        return xray.write_xray_units(include_ws=include_ws,
+                                     disabled=get_disabled_protocols())
 
     def apply_users(self, users: list[dict]) -> None:
         from vwn.modules import users as users_mod

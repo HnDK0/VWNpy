@@ -2,6 +2,7 @@
 
 import io
 import os
+import stat
 
 import pytest
 
@@ -344,6 +345,79 @@ def test_add_domain(monkeypatch, tmp_path):
     assert tor.list_domains() == ["example.com"]
 
 
+def test_add_domain_validates_and_is_atomic(monkeypatch, tmp_path):
+    monkeypatch.setattr(tor, "DOMAINS_FILE", str(tmp_path / "domains.txt"))
+    calls = []
+    orig = tor.write_atomic
+
+    def spy(path, content, **kw):
+        calls.append(path)
+        return orig(path, content, **kw)
+
+    monkeypatch.setattr(tor, "write_atomic", spy)
+    for bad in ("", "not a domain", "a/b", "http://example.com",
+                "example.com\n"):
+        with pytest.raises(ValueError):
+            tor.add_domain(bad)
+    assert tor.list_domains() == []
+    assert calls == []
+    assert tor.add_domain("example.com") is True
+    assert calls == [str(tmp_path / "domains.txt")]
+    assert not list(tmp_path.glob(".domains.txt.*.tmp"))
+
+
+def test_add_domain_with_outbound_applies_split_and_mode(monkeypatch, tmp_path):
+    import json
+    from vwn.core import config as vc
+
+    monkeypatch.setattr(vc, "XRAY_DIR", str(tmp_path))
+    monkeypatch.setattr(tor, "DOMAINS_FILE", str(tmp_path / "tor_domains.txt"))
+    monkeypatch.setattr("vwn.cores.refresh.apply_tunnel_change", lambda: None)
+    cfg = {"routing": {"rules": [
+        {"type": "field", "port": "0-65535", "outboundTag": "free"},
+    ]}, "outbounds": [
+        {"tag": "tor", "protocol": "socks"},
+        {"tag": "free", "protocol": "freedom"},
+    ]}
+    p = tmp_path / "grpc.json"
+    p.write_text(json.dumps(cfg), encoding="utf-8")
+
+    assert tor.add_domain("example.com") is True
+    assert vc.vwn_conf_get("TOR_TUNNEL_MODE") == "Split"
+    result = json.loads(p.read_text(encoding="utf-8"))
+    split = [r for r in result["routing"]["rules"]
+             if r.get("outboundTag") == "tor"]
+    assert len(split) == 1
+    assert split[0]["domain"] == ["domain:example.com"]
+
+
+def test_remove_domain_without_mode_keeps_outbound(monkeypatch, tmp_path):
+    import json
+    from vwn.core import config as vc
+
+    monkeypatch.setattr(vc, "XRAY_DIR", str(tmp_path))
+    monkeypatch.setattr(tor, "DOMAINS_FILE", str(tmp_path / "tor_domains.txt"))
+    monkeypatch.setattr("vwn.cores.refresh.apply_tunnel_change", lambda: None)
+    cfg = {"routing": {"rules": [
+        {"type": "field", "domain": ["domain:example.com"], "outboundTag": "tor"},
+        {"type": "field", "port": "0-65535", "outboundTag": "free"},
+    ]}, "outbounds": [
+        {"tag": "tor", "protocol": "socks"},
+        {"tag": "free", "protocol": "freedom"},
+    ]}
+    p = tmp_path / "grpc.json"
+    p.write_text(json.dumps(cfg), encoding="utf-8")
+    (tmp_path / "tor_domains.txt").write_text("example.com\n", encoding="utf-8")
+    assert vc.vwn_conf_get("TOR_TUNNEL_MODE") is None
+
+    tor.remove_domain(0)
+    result = json.loads(p.read_text(encoding="utf-8"))
+    assert tor.list_domains() == []
+    assert any(o["tag"] == "tor" for o in result["outbounds"])
+    assert not [r for r in result["routing"]["rules"]
+                if r.get("outboundTag") == "tor" and r.get("domain")]
+
+
 def test_add_domain_multi(monkeypatch, tmp_path):
     monkeypatch.setattr(tor, "DOMAINS_FILE", str(tmp_path / "domains.txt"))
     tor.add_domain("b.com")
@@ -426,3 +500,87 @@ def test_reapply_routing_global(monkeypatch, tmp_path):
     port_rules = [r for r in result["routing"]["rules"]
                   if r.get("outboundTag") == "tor" and r.get("port") == "0-65535"]
     assert len(port_rules) == 1
+
+
+def test_tor_config_mode_0644(monkeypatch, tmp_path):
+    monkeypatch.setattr(tor, "CONFIG", str(tmp_path / "tor" / "torrc"))
+    tor._write_config("DE")
+    assert stat.S_IMODE(os.stat(tor.CONFIG).st_mode) == 0o644
+    content = open(tor.CONFIG, encoding="utf-8").read()
+    assert "ExitNodes {DE}" in content
+
+
+def test_tor_official_repo_uses_unique_tmp_keyfile(monkeypatch, tmp_path):
+    repo = tmp_path / "sources.list.d" / "tor.list"
+    keyring = tmp_path / "keyring.gpg"
+    monkeypatch.setattr(tor, "REPO_FILE", str(repo))
+    monkeypatch.setattr(tor, "KEYRING", str(keyring))
+    key_paths = []
+
+    class R:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    class LsbR(R):
+        stdout = "noble\n"
+
+    def fake_run(cmd, *a, **kw):
+        cmd = list(cmd)
+        if cmd[:2] == ["lsb_release", "-sc"]:
+            return LsbR()
+        if cmd[0] == "curl":
+            p = cmd[cmd.index("-o") + 1]
+            assert os.path.exists(p)
+            key_paths.append(p)
+        return R()
+
+    monkeypatch.setattr(tor.shell, "run", fake_run)
+
+    assert tor._add_official_repo() is True
+    assert key_paths
+    assert key_paths[-1] != "/tmp/tor-key.asc"
+    assert not os.path.exists(key_paths[-1])
+    assert stat.S_IMODE(repo.stat().st_mode) == 0o644
+    assert "noble main" in repo.read_text(encoding="utf-8")
+
+    repo.unlink()
+    assert tor._add_official_repo() is True
+    assert len(key_paths) == 2
+    assert key_paths[0] != key_paths[1]
+    assert not os.path.exists(key_paths[-1])
+
+
+def test_tor_empty_domains_apply_clears_split_mode(monkeypatch, tmp_path):
+    from vwn.core import config
+    from vwn.modules import tor
+    monkeypatch.setattr(config, "XRAY_DIR", str(tmp_path))
+    monkeypatch.setattr(tor, "DOMAINS_FILE", str(tmp_path / "tor_domains.txt"))
+    monkeypatch.setattr("vwn.core.tunnel_state.sync", lambda: None)
+    monkeypatch.setattr("vwn.cores.refresh.apply_tunnel_change", lambda: False)
+    (tmp_path / "tor_domains.txt").write_text("", encoding="utf-8")
+    config.vwn_conf_set("TOR_TUNNEL_MODE", "Split")
+    cfg = {"outbounds": [{"tag": "tor", "protocol": "socks"},
+                         {"tag": "free", "protocol": "freedom"}],
+           "routing": {"rules": [
+               {"type": "field", "domain": ["domain:old.com"],
+                "outboundTag": "tor"},
+               {"type": "field", "port": "0-65535", "outboundTag": "free"}]}}
+    import json
+    (tmp_path / "grpc.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+    tor._apply_domains()
+
+    assert config.vwn_conf_get("TOR_TUNNEL_MODE") is None
+    rules = json.loads((tmp_path / "grpc.json").read_text(encoding="utf-8"))["routing"]["rules"]
+    assert not any(r.get("outboundTag") == "tor" for r in rules)
+
+
+def test_tor_missing_domains_file_clears_split_mode(monkeypatch, tmp_path):
+    from vwn.core import config
+    from vwn.modules import tor
+    monkeypatch.setattr(config, "XRAY_DIR", str(tmp_path))
+    monkeypatch.setattr(tor, "DOMAINS_FILE", str(tmp_path / "missing.txt"))
+    config.vwn_conf_set("TOR_TUNNEL_MODE", "Split")
+    tor._apply_domains()
+    assert config.vwn_conf_get("TOR_TUNNEL_MODE") is None

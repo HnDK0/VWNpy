@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import os
+import stat
 
 import pytest
 
@@ -87,6 +88,100 @@ def test_install_downloads_binary(monkeypatch, tmp_path):
 
     # verify service written
     assert os.path.isfile(psiphon.SERVICE)
+
+
+@pytest.mark.parametrize("method,port", [
+    ("native", 10808),
+    ("amnezia", 10809),
+    ("warp-svc", 40000),
+])
+def test_warp_port_and_upstream_mapping(monkeypatch, method, port):
+    monkeypatch.setattr(
+        psiphon.config, "vwn_conf_get",
+        lambda k: method if k == "WARP_METHOD" else None)
+    assert psiphon._warp_port() == port
+    assert psiphon._warp_upstream() == f"socks5://127.0.0.1:{port}"
+
+
+def test_warp_port_legacy_fallback_warns(monkeypatch, capsys):
+    monkeypatch.setattr(psiphon.config, "vwn_conf_get", lambda k: None)
+    assert psiphon._warp_port() == 40000
+    assert psiphon._warp_upstream() == "socks5://127.0.0.1:40000"
+    assert "40000" in capsys.readouterr().out
+
+
+def test_install_warp_mode_known_method_requires_port(monkeypatch, tmp_path):
+    binp = tmp_path / "psiphon-tunnel-core"
+    binp.write_text("x")
+    monkeypatch.setattr(psiphon, "BIN", str(binp))
+    monkeypatch.setattr(psiphon, "CONFIG", str(tmp_path / "psiphon.json"))
+    monkeypatch.setattr(psiphon, "SERVICE", str(tmp_path / "psiphon.service"))
+    monkeypatch.setattr(psiphon, "MODE_FILE", str(tmp_path / "psiphon_mode"))
+    monkeypatch.setattr(psiphon, "COUNTRY_FILE", str(tmp_path / "psiphon_country"))
+    monkeypatch.setattr(psiphon, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(psiphon, "LOG_DIR", str(tmp_path / "log"))
+    monkeypatch.setattr(
+        psiphon.config, "vwn_conf_get",
+        lambda k: "native" if k == "WARP_METHOD" else None)
+    ports = []
+    monkeypatch.setattr(psiphon.shell, "port_listening",
+                        lambda p, *a, **k: ports.append(p) or False)
+
+    assert psiphon.install(country="DE", tunnel_mode="warp") is False
+    assert ports == [10808]
+    assert not os.path.exists(psiphon.CONFIG)
+    assert not os.path.exists(psiphon.MODE_FILE)
+
+
+def test_install_warp_mode_known_method_uses_its_port(monkeypatch, tmp_path):
+    binp = tmp_path / "psiphon-tunnel-core"
+    binp.write_text("x")
+    monkeypatch.setattr(psiphon, "BIN", str(binp))
+    monkeypatch.setattr(psiphon, "CONFIG", str(tmp_path / "psiphon.json"))
+    monkeypatch.setattr(psiphon, "SERVICE", str(tmp_path / "psiphon.service"))
+    monkeypatch.setattr(psiphon, "MODE_FILE", str(tmp_path / "psiphon_mode"))
+    monkeypatch.setattr(psiphon, "COUNTRY_FILE", str(tmp_path / "psiphon_country"))
+    monkeypatch.setattr(psiphon, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(psiphon, "LOG_DIR", str(tmp_path / "log"))
+    monkeypatch.setattr(psiphon.config, "XRAY_DIR", str(tmp_path))
+    monkeypatch.setattr(psiphon.time, "sleep", lambda s: None)
+    monkeypatch.setattr(
+        psiphon.config, "vwn_conf_get",
+        lambda k: "amnezia" if k == "WARP_METHOD" else None)
+    ports = []
+    monkeypatch.setattr(psiphon.shell, "port_listening",
+                        lambda p, *a, **k: ports.append(p) or True)
+    monkeypatch.setattr(psiphon.shell, "run",
+                        lambda *a, **k: type("R", (), {
+                            "returncode": 0, "stdout": "x86_64"})())
+    monkeypatch.setattr(psiphon, "add_outbound", lambda *a: None)
+    monkeypatch.setattr("vwn.cores.refresh.restart_active_services",
+                        lambda: None)
+
+    assert psiphon.install(country="DE", tunnel_mode="warp") is True
+    assert 10809 in ports
+    with open(psiphon.CONFIG) as f:
+        cfg = json.load(f)
+    assert cfg["UpstreamProxyURL"] == "socks5://127.0.0.1:10809"
+
+
+def test_change_country_warp_uses_warp_port(monkeypatch, tmp_path):
+    monkeypatch.setattr(psiphon, "CONFIG", str(tmp_path / "psiphon.json"))
+    monkeypatch.setattr(psiphon, "MODE_FILE", str(tmp_path / "psiphon_mode"))
+    monkeypatch.setattr(psiphon, "COUNTRY_FILE", str(tmp_path / "psiphon_country"))
+    monkeypatch.setattr(
+        psiphon.config, "vwn_conf_get",
+        lambda k: "amnezia" if k == "WARP_METHOD" else None)
+    (tmp_path / "psiphon_mode").write_text("warp")
+    monkeypatch.setattr(psiphon.shell, "run",
+                        lambda *a, **k: type("R", (), {
+                            "returncode": 0, "stdout": ""})())
+
+    psiphon.change_country("DE")
+    with open(psiphon.CONFIG) as f:
+        cfg = json.load(f)
+    assert cfg["UpstreamProxyURL"] == "socks5://127.0.0.1:10809"
+    assert cfg["EgressRegion"] == "DE"
 
 
 def test_install_warp_mode(monkeypatch, tmp_path):
@@ -201,6 +296,15 @@ def test_add_domain(monkeypatch, tmp_path):
     ok = psiphon.add_domain("example.com")
     assert ok is True
     assert psiphon.list_domains() == ["example.com"]
+    assert psiphon.config.vwn_conf_get("PSIPHON_TUNNEL_MODE") == "Split"
+
+
+@pytest.mark.parametrize("bad", ["", "bad domain", "a/b", "example.com\n"])
+def test_add_domain_validates_domain(monkeypatch, tmp_path, bad):
+    monkeypatch.setattr(psiphon.config, "XRAY_DIR", str(tmp_path))
+    with pytest.raises(ValueError):
+        psiphon.add_domain(bad)
+    assert not (tmp_path / "psiphon_domains.txt").exists()
 
 
 def test_remove_domain(monkeypatch, tmp_path):
@@ -354,3 +458,53 @@ def test_add_outbound_updates_existing_tag(monkeypatch, tmp_path):
     assert ipsi[0]["settings"]["address"] == "127.0.0.1"
     tags = [o["tag"] for o in cfg2["outbounds"]]
     assert tags.index("psiphon") < tags.index("block")
+
+
+def test_change_country_does_not_ignore_stopped_warp(monkeypatch, tmp_path):
+    monkeypatch.setattr(psiphon, "CONFIG", str(tmp_path / "psiphon.json"))
+    monkeypatch.setattr(psiphon, "MODE_FILE", str(tmp_path / "psiphon_mode"))
+    monkeypatch.setattr(psiphon, "COUNTRY_FILE", str(tmp_path / "psiphon_country"))
+    (tmp_path / "psiphon_mode").write_text("warp")
+    monkeypatch.setattr(
+        psiphon.config, "vwn_conf_get",
+        lambda k: "native" if k == "WARP_METHOD" else (
+            "1" if k == "WARP_STOPPED" else None))
+    calls = []
+    monkeypatch.setattr(psiphon.shell, "run",
+                        lambda *a, **k: calls.append(a) or type("R", (), {})())
+    assert psiphon.change_country("DE") is False
+    assert not os.path.exists(psiphon.CONFIG)
+    assert calls == []
+    assert psiphon.config.vwn_conf_get("WARP_STOPPED") == "1"
+
+
+def test_psiphon_configs_and_service_permissions(monkeypatch, tmp_path):
+    binp = tmp_path / "psiphon-tunnel-core"
+    binp.write_text("x", encoding="utf-8")
+    monkeypatch.setattr(psiphon, "BIN", str(binp))
+    monkeypatch.setattr(psiphon, "CONFIG", str(tmp_path / "psiphon.json"))
+    monkeypatch.setattr(psiphon, "SERVICE", str(tmp_path / "psiphon.service"))
+    monkeypatch.setattr(psiphon, "MODE_FILE", str(tmp_path / "psiphon_mode"))
+    monkeypatch.setattr(psiphon, "COUNTRY_FILE",
+                        str(tmp_path / "psiphon_country"))
+    monkeypatch.setattr(psiphon, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(psiphon, "LOG_DIR", str(tmp_path / "log"))
+    monkeypatch.setattr(psiphon.config, "XRAY_DIR", str(tmp_path))
+    monkeypatch.setattr(psiphon.time, "sleep", lambda s: None)
+    monkeypatch.setattr(psiphon.shell, "port_listening", lambda *a, **k: True)
+    monkeypatch.setattr(psiphon.shell, "service_active", lambda s: True)
+
+    class R:
+        returncode = 0
+        stdout = "x86_64"
+        stderr = ""
+
+    monkeypatch.setattr(psiphon.shell, "run", lambda *a, **k: R())
+    monkeypatch.setattr(psiphon, "add_outbound", lambda *a: None)
+    monkeypatch.setattr("vwn.cores.refresh.restart_active_services",
+                        lambda: None)
+
+    assert psiphon.install(country="DE") is True
+    for path in (psiphon.CONFIG, psiphon.SERVICE, psiphon.MODE_FILE,
+                 psiphon.COUNTRY_FILE):
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o644, path

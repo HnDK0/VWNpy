@@ -22,11 +22,14 @@ if [ ! -x bin/mihomo ]; then
   chmod +x bin/mihomo
 fi
 
+FAIL=0
 cleanup() {
   pkill -9 -x mihomo 2>/dev/null || true
   pkill -9 -x xray 2>/dev/null || true
   sleep 1
+  return 0
 }
+trap 'rc=$?; cleanup; exit "$rc"' EXIT
 cleanup
 
 # SOCKS outbound VWN format (flat settings) — Xray 26.10.31 и 26.12.22
@@ -228,6 +231,7 @@ run_client() {
     echo " ${NAME}-OK"
   else
     echo " ${NAME}-FAIL"
+    FAIL=1
     tail -20 "work/client-${NAME}.log"
   fi
   kill -9 $PID 2>/dev/null || true; wait $PID 2>/dev/null || true
@@ -250,9 +254,11 @@ run_upload() {
       echo " ${NAME}-upload-OK"
     else
       echo " ${NAME}-upload-SIZE-FAIL ($got)"
+      FAIL=1
     fi
   else
     echo " ${NAME}-upload-FAIL"
+    FAIL=1
     tail -20 "work/client-${NAME}-upload.log"
   fi
   kill -9 $PID 2>/dev/null || true; wait $PID 2>/dev/null || true
@@ -297,7 +303,7 @@ EOF
 for VE in off on; do
   echo "########## VE=${VE} ##########"
   cleanup
-  run_server "$VE" || { echo "server failed"; cleanup; continue; }
+  run_server "$VE" || { echo "server failed"; FAIL=1; cleanup; continue; }
   ENC_EFF="none"; [ "$VE" = "on" ] && ENC_EFF="$ENC"
 
   make_reality_client
@@ -315,8 +321,17 @@ for VE in off on; do
 
   echo "--- server errors ---"
   grep -a -iE 'error|fail|invalid|reject|panic|decrypt' work/transports-server.log | tail -20 || true
-  kill -9 $SRV 2>/dev/null || true; wait $SRV 2>/dev/null || true
+  if ! kill -9 "$SRV" 2>/dev/null; then
+    echo "failed to stop server"
+    FAIL=1
+  fi
+  wait "$SRV" 2>/dev/null || true
   sleep 1
 done
 
-cleanup
+if [ "${VWN_E2E_FORCE_FAIL:-0}" = "1" ]; then
+  echo "VWN_E2E_FORCE_FAIL=1: forcing failure"
+  FAIL=1
+fi
+
+exit "$FAIL"
