@@ -440,9 +440,10 @@ _XHTTP_SERVER_EXTRA = {"xPaddingBytes": "100-1000"}
 
 def _xhttp_server_settings(path: str) -> dict:
     """Серверный XHTTP всегда mode=auto: принимает stream-one/stream-up/
-    packet-up. Закреплённый режим режет клиентов (auto по TLS = stream-up).
-    Версионно-зависимые поля (scMax*) не пишем. xmux/noGRPCHeader — только
-    клиентские поля и на сервере не применяются."""
+    packet-up. Закреплённый режим режет клиентов. Версионно-зависимые поля
+    (scMax*) не пишем. xmux/noGRPCHeader — только клиентские поля и на сервере
+    не применяются. Клиентский auto без Reality фактически packet-up, но для
+    Gcore публикуем явный packet-up."""
     return {"path": path, "mode": "auto", "extra": dict(_XHTTP_SERVER_EXTRA)}
 
 
@@ -1416,7 +1417,26 @@ def nginx_grpc_location(service: str, port: int) -> str:
     )
 
 
-def nginx_xhttp_location(path: str, port: int) -> str:
+def nginx_xhttp_location(path: str, port: int,
+                         provider: str = "cloudflare") -> str:
+    if provider == "gcore":
+        # Gcore edge ходит к origin только по HTTP/1.1 (HTTP/2/gRPC не поддерживается).
+        return (
+            "location ^~ " + path + " {\n"
+            "    if ($request_method !~ ^(GET|POST)$) { return 404; }\n"
+            "    client_max_body_size 0;\n"
+            "    client_body_timeout 1w;\n"
+            "    proxy_http_version 1.1;\n"
+            "    proxy_set_header Host $host;\n"
+            "    proxy_set_header Connection \"\";\n"
+            "    proxy_buffering off;\n"
+            "    proxy_request_buffering off;\n"
+            "    proxy_read_timeout 1w;\n"
+            "    proxy_send_timeout 1w;\n"
+            "    send_timeout 1w;\n"
+            "    proxy_pass http://127.0.0.1:" + str(port) + ";\n"
+            "}"
+        )
     return (
         "location ^~ " + path + " {\n"
         "    if ($request_method !~ ^(GET|POST)$) { return 404; }\n"
@@ -1829,6 +1849,11 @@ def rebuild_configs(refresh_ip: bool = False) -> None:
 
 # ── gRPC / XHTTP management ────────────────────────────────────────
 
+def _cdn_provider() -> str:
+    from vwn.modules import cdn as _cdn
+    return _cdn.provider()
+
+
 def _re_render_nginx(**overrides) -> None:
     from urllib.parse import urlparse
     tpl = os.path.join(os.path.dirname(__file__), "..", "data", "nginx_loopback.conf")
@@ -1901,7 +1926,9 @@ def _re_render_nginx(**overrides) -> None:
         GRPC_LOCATION=("" if "grpc" in disabled else
                        nginx_grpc_location(grpc_service, config.XRAY_GRPC_PORT)),
         XHTTP_LOCATION=("" if "xhttp" in disabled else
-                        nginx_xhttp_location(xhttp_path, config.XRAY_XHTTP_PORT)),
+                        nginx_xhttp_location(
+                            xhttp_path, config.XRAY_XHTTP_PORT,
+                            provider=overrides.get("provider") or _cdn_provider())),
         XRAY_GRPC_PORT=config.XRAY_GRPC_PORT, XRAY_XHTTP_PORT=config.XRAY_XHTTP_PORT,
     )
     _apply_privacy_configs()

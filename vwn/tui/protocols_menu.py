@@ -12,7 +12,7 @@ def _show_qr(kind: str) -> None:
     from vwn.modules.sub import build_qr_url, render_qr
     try:
         text = render_qr(build_qr_url(kind))
-    except ValueError as exc:
+    except (ValueError, RuntimeError) as exc:
         console.print(f"Ошибка: {exc}", style="red", markup=False)
     else:
         console.print(text, markup=False)
@@ -204,8 +204,13 @@ def manage_grpc_xhttp() -> None:
                                   disable_vless_encryption, check_cert)
     from vwn.modules.sub import get_disabled_protocols
 
+    def _provider() -> str:
+        from vwn.modules import cdn as _cdn
+        return _cdn.provider()
+
     def render() -> None:
         disabled = get_disabled_protocols()
+        provider = _provider()
         units = {
             "grpc": core_unit("grpc"),
             "xhttp": core_unit("xhttp"),
@@ -230,8 +235,17 @@ def manage_grpc_xhttp() -> None:
         console.print(f"  Домен:    {info['domain']}")
         console.print(f"  URL загл.: {info['stub_url']}")
         console.print(f"  gRPC:     {info['grpc_service']} (mode: {info['grpc_mode']})")
-        console.print(f"  XHTTP:    {info['xhttp_path']} (mode: {info['xhttp_mode']})")
-        console.print(f"  XHTTP CDN: {info.get('xhttp_cdn_mode', 'auto')}")
+        if provider == "gcore":
+            console.print(
+                f"  XHTTP:    {info['xhttp_path']} (mode: packet-up — Gcore;"
+                f" сохранено: {info['xhttp_mode']})")
+            console.print(
+                "  XHTTP CDN: packet-up (Gcore; сохранено:"
+                f" {info.get('xhttp_cdn_mode', 'auto')})")
+            console.print("  CDN:      gcore (gRPC-CDN недоступен)")
+        else:
+            console.print(f"  XHTTP:    {info['xhttp_path']} (mode: {info['xhttp_mode']})")
+            console.print(f"  XHTTP CDN: {info.get('xhttp_cdn_mode', 'auto')}")
         console.print(f"  XHTTP direct: {'публикуется' if _sub_state.xhttp_direct_enabled() else 'скрыт'}")
         console.print(f"  WS:       {info.get('ws_path', '')}")
         console.print(f"  VE:       {'on' if ve['enabled'] else 'off'} (Reality: none)")
@@ -259,7 +273,16 @@ def manage_grpc_xhttp() -> None:
             run_task("Смена XHTTP path", lambda: update_xhttp_path(p))
             wait_key()
 
+    def _gcore_mode_note(what: str, saved: str) -> None:
+        console.print(
+            f"  [yellow]Активен Gcore: эффективный режим {what} = packet-up "
+            f"(сохранено: {saved}); сохранённое значение не меняется[/]")
+
     def change_xhttp_mode() -> None:
+        if _provider() == "gcore":
+            _gcore_mode_note("XHTTP", config.vwn_conf_get("XHTTP_MODE") or "auto")
+            wait_key()
+            return
         mode = ask_list("XHTTP mode", ["auto", "stream-one", "stream-up",
                                        "packet-up", "none"])
         if mode is None:
@@ -268,6 +291,11 @@ def manage_grpc_xhttp() -> None:
         wait_key()
 
     def change_xhttp_cdn_mode() -> None:
+        if _provider() == "gcore":
+            _gcore_mode_note(
+                "XHTTP CDN", config.vwn_conf_get("XHTTP_CDN_MODE") or "auto")
+            wait_key()
+            return
         mode = ask_list("XHTTP CDN mode", ["auto", "stream-one", "stream-up",
                                            "packet-up", "none"])
         if mode is None:

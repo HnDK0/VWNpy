@@ -698,3 +698,15 @@ def test_systemctl_units_falls_back_when_batch_fails(monkeypatch):
         ["systemctl", "disable", "xray-reality"],
         ["systemctl", "disable", "xray-ws"],
     ]
+
+
+def test_switch_preserves_gcore_cdn_keys(monkeypatch):
+    old = FakeBackend("xray", ("xray-reality", "xray-grpc"))
+    new = FakeBackend("mihomo", ("mihomo-reality",))
+    env = _setup(monkeypatch, old, new)
+    env["values"]["CDN_PROVIDER"] = "gcore"
+    env["values"]["GCORE_DOMAIN"] = "cdn.example.com"
+    switch.switch_to("mihomo")
+    assert env["values"]["CDN_PROVIDER"] == "gcore"
+    assert env["values"]["GCORE_DOMAIN"] == "cdn.example.com"
+    assert env["values"]["CORE"] == "mihomo"

@@ -1593,3 +1593,76 @@ def test_validate_uppercase_service_name_is_not_reserved():
     from vwn.core.validate import validate_grpc_service
     assert validate_grpc_service("S") == "S"
     assert validate_grpc_service("SUB") == "SUB"
+
+
+# ── Gcore provider-aware nginx ────────────────────────────────────
+
+def test_nginx_xhttp_location_cloudflare_golden():
+    block = xray.nginx_xhttp_location("/xh", 50002)
+    assert "grpc_pass grpc://127.0.0.1:50002;" in block
+    assert "proxy_pass" not in block
+    assert "grpc_read_timeout 1w;" in block
+
+
+def test_nginx_xhttp_location_gcore_proxy_http11():
+    block = xray.nginx_xhttp_location("/xh", 50002, provider="gcore")
+    assert "proxy_pass http://127.0.0.1:50002;" in block
+    assert "proxy_http_version 1.1;" in block
+    assert 'proxy_set_header Connection "";' in block
+    assert "proxy_buffering off;" in block
+    assert "proxy_request_buffering off;" in block
+    assert "proxy_read_timeout 1w;" in block
+    assert "proxy_send_timeout 1w;" in block
+    assert "client_body_timeout 1w;" in block
+    assert "client_max_body_size 0;" in block
+    assert "GET|POST" in block
+    assert "grpc_pass" not in block
+
+
+def test_re_render_nginx_provider_aware(paths):
+    xray.provision_configs("vpn.example.com", "https://example.com/",
+                           "microsoft.com:443", private_key="PRIV")
+    ng = (paths / "xray_loopback.conf").read_text(encoding="utf-8")
+    assert "grpc_pass grpc://127.0.0.1:50002;" in ng
+    config.vwn_conf_set("CDN_PROVIDER", "gcore")
+    xray._re_render_nginx()
+    ng = (paths / "xray_loopback.conf").read_text(encoding="utf-8")
+    assert "proxy_pass http://127.0.0.1:50002;" in ng
+    assert "grpc_pass grpc://127.0.0.1:50002;" not in ng
+    assert "grpc_pass grpc://127.0.0.1:50001;" in ng  # gRPC не меняется
+    config.vwn_conf_set("CDN_PROVIDER", "cloudflare")
+    xray._re_render_nginx()
+    ng = (paths / "xray_loopback.conf").read_text(encoding="utf-8")
+    assert "grpc_pass grpc://127.0.0.1:50002;" in ng
+    assert "proxy_pass http://127.0.0.1:50002;" not in ng
+
+
+# ── Sub HTML: no-transform, self-host QR, CSP, package-data ────────
+
+def test_nginx_template_sub_html_no_transform_csp_and_qr_location():
+    tpl = os.path.join(os.path.dirname(xray.__file__), "..", "data",
+                       "nginx_loopback.conf")
+    text = open(tpl, encoding="utf-8").read()
+    assert "no-cache, no-store, must-revalidate, no-transform" in text
+    start = text.index("location ~ ^/sub/")
+    html_loc = text[start:text.index("\n    }", start)]
+    assert "gzip on;" in html_loc and "gzip_comp_level 5;" in html_loc
+    assert "gzip off;" not in html_loc
+    root_start = text.index("    location / {")
+    root_loc = text[root_start:text.index("\n    }", root_start)]
+    assert "gzip on;" in root_loc and "gzip_proxied any;" in root_loc
+    assert "application/javascript" in root_loc
+    assert "location = /sub/qrcode.min.js" in text
+    assert "application/javascript js" in text
+    assert "cdnjs.cloudflare.com" not in text
+    assert "fonts.googleapis.com" not in text
+    assert "base-uri 'none'" in text
+    assert "form-action 'none'" in text
+    assert "connect-src 'none'" in text
+    assert "script-src 'self' 'unsafe-inline';" in text
+
+
+def test_pyproject_package_data_includes_js():
+    root = os.path.dirname(os.path.dirname(os.path.dirname(xray.__file__)))
+    text = open(os.path.join(root, "pyproject.toml"), encoding="utf-8").read()
+    assert '"*.js"' in text

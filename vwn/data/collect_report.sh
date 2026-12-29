@@ -237,7 +237,7 @@ elif cmd == "conf":
     allow = ("DOMAIN", "REALITY_MODE", "REALITY_XHTTP_MODE", "XHTTP_MODE", "REALITY_DEST",
              "REALITY_PORT", "DISABLED_PROTOCOLS", "CDN_MODE", "DNS_V4_PRIMARY",
              "DNS_V4_FALLBACK", "DNS_V6_PRIMARY", "CORE", "MIHOMO_VERSION",
-             "XHTTP_DIRECT")
+             "XHTTP_DIRECT", "CDN_PROVIDER", "GCORE_DOMAIN")
     try:
         for line in open(sys.argv[2], encoding="utf-8"):
             line = line.rstrip("\n")

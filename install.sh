@@ -18,22 +18,52 @@ usage() {
 
   bash <(curl -sL ${REPO}/raw/main/install.sh) --domain your.domain [флаги...]
 
-Флаги:
-  --domain   Домен (A-запись на этот сервер)        [обязательный]
-  --stub     Сайт-заглушка fallback                  [https://httpbin.org/]
-  --cert-method  standalone / cf / self              [standalone]
-  --bbr      Включить BBR                            [выкл]
-  --fail2ban Установить Fail2Ban                      [выкл]
-  --no-vless-enc  Отключить VE для XHTTP/gRPC/WS       [выкл]
-  --help     Показать справку
+Основное:
+  --domain        Домен (A-запись на этот сервер)        [обязательный]
+  --stub          Сайт-заглушка fallback                  [https://httpbin.org/]
+  --core          Ядро: xray | mihomo                     [xray]
+  --xhttp-mode    auto|stream-one|stream-up|packet-up|none [auto]
+  --reality-mode  tcp | xhttp                             [по умолчанию]
 
-Полный список флагов: ${REPO}
+Сертификат и доступ:
+  --cert-method   standalone | cf | self                  [standalone]
+  --cf-email      Email Cloudflare (для --cert-method cf)
+  --cf-key        API Key Cloudflare (для --cert-method cf)
+  --reality-port  Публичный порт Reality                  [443]
+  --ssh-port      Порт SSH                                [22]
+
+CDN:
+  --cdn-provider      cloudflare | gcore (не задан = не менять)
+  --gcore-domain      Домен Gcore CDN (требуется для gcore)
+  --gcore-dns-mode    gcore | manual                      [gcore]
+  --gcore-token       Gcore API-токен (лучше через файл/env)
+  --gcore-token-file  Файл с Gcore API-токеном
+  --gcore-cert        Путь к custom-сертификату (с --gcore-key)
+  --gcore-key         Путь к ключу custom-сертификата
+
+Туннели:
+  --psiphon           Установить Psiphon tunnel
+  --psiphon-country   Страна Psiphon (2 буквы: DE, NL, US)
+  --psiphon-warp      Psiphon поверх WARP (ставит WARP при необходимости)
+  --no-warp           Не устанавливать WARP
+
+Безопасность / производительность:
+  --bbr           Включить BBR                            [выкл]
+  --fail2ban      Установить Fail2Ban                      [выкл]
+  --jail          Включить WebJail (nginx)                 [выкл]
+  --ipv6          Не отключать IPv6                        [выкл]
+  --cpu-guard     Включить CPU Guard                       [выкл]
+  --no-vless-enc  Отключить VE для XHTTP/gRPC/WS           [выкл]
+
+  --help          Показать справку
+
+Полный список флагов и примеры: ${REPO}
 EOF
   exit 0
 }
 
-[[ "$EUID" -eq 0 ]] || { echo "Ошибка: запустите от имени root (sudo bash install.sh)"; exit 1; }
 [[ "$#" -eq 0 || "$1" == "--help" || "$1" == "-h" ]] && usage
+[[ "$EUID" -eq 0 ]] || { echo "Ошибка: запустите от имени root (sudo bash install.sh)"; exit 1; }
 
 # 1. python3 + python3-venv (venv нужен из-за PEP 668 на Debian 12/Ubuntu 24.04)
 if ! command -v python3 &>/dev/null; then

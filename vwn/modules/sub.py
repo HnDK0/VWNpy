@@ -25,6 +25,24 @@ _logger = logging.getLogger(__name__)
 SUB_DIR = "/usr/local/etc/xray/sub"
 
 
+def ensure_sub_assets(output_dir: str) -> None:
+    """Скопировать self-host ассеты шаблона (qrcode.min.js) в каталог подписок."""
+    src = os.path.join(os.path.dirname(__file__), "..", "data", "qrcode.min.js")
+    try:
+        data = Path(src).read_bytes()
+    except OSError:
+        _logger.warning("qrcode.min.js не найден в пакете: %s", src)
+        return
+    os.makedirs(output_dir, exist_ok=True)
+    dst = os.path.join(output_dir, "qrcode.min.js")
+    try:
+        if os.path.isfile(dst) and Path(dst).read_bytes() == data:
+            return
+    except OSError:
+        pass
+    write_atomic(dst, data.decode("utf-8"), mode=0o644)
+
+
 def _resolve_conf_domain(raw: "str | None") -> str:
     """DOMAIN из vwn.conf: legacy-мусор → example.com с записью в conf."""
     if not raw:
@@ -55,12 +73,39 @@ _XHTTP_CLIENT_EXTRA_BASE = {
 }
 
 
-def _xhttp_client_extra(cdn: bool = False) -> dict:
-    return {**_XHTTP_CLIENT_EXTRA_BASE, "noGRPCHeader": not cdn}
+def _cdn_provider() -> str:
+    from vwn.modules import cdn as _cdn
+    return _cdn.provider()
 
 
-def _xhttp_client_extra_json(cdn: bool = False) -> str:
-    return json.dumps(_xhttp_client_extra(cdn), separators=(",", ":"))
+def effective_xhttp_mode(mode: str, provider: str = "cloudflare") -> str:
+    """Эффективный режим XHTTP: Gcore поддерживает только packet-up."""
+    if provider == "gcore":
+        return "packet-up"
+    return mode or "auto"
+
+
+def _require_gcore_domain(provider: str) -> str:
+    if provider != "gcore":
+        return ""
+    raw = (config.vwn_conf_get("GCORE_DOMAIN") or "").strip()
+    if not raw:
+        raise RuntimeError(
+            "GCORE_DOMAIN не задан — настройте Gcore CDN в мастере")
+    try:
+        return validate_domain(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"GCORE_DOMAIN={raw!r} некорректен: {exc}") from exc
+
+
+def _xhttp_client_extra(cdn: bool = False, provider: str = "cloudflare") -> dict:
+    no_grpc = (not cdn) or provider == "gcore"
+    return {**_XHTTP_CLIENT_EXTRA_BASE, "noGRPCHeader": no_grpc}
+
+
+def _xhttp_client_extra_json(cdn: bool = False,
+                             provider: str = "cloudflare") -> str:
+    return json.dumps(_xhttp_client_extra(cdn, provider), separators=(",", ":"))
 
 
 def generate_reality_url(
@@ -231,18 +276,23 @@ def build_mihomo_proxies(
     cdn_hosts: list[str] | None = None,
     flag: "str | None" = None,
     modes: "str | None" = None,
+    provider: str = "cloudflare",
+    gcore_domain: str = "",
 ) -> list[dict]:
     proxies: list[dict] = []
     enc = "" if vless_encryption in ("", "none") else vless_encryption
     cdn = connect_host != domain
     hosts = cdn_hosts or [connect_host]
+    if provider == "gcore" and not gcore_domain:
+        raise RuntimeError("GCORE_DOMAIN не задан — настройте Gcore CDN в мастере")
+    cdn_domain = gcore_domain if provider == "gcore" else domain
     if flag is None:
         flag = users.get_cached_flag()
     if modes is None:
         modes = users.get_active_modes_suffix()
 
-    # gRPC только через CDN
-    if cdn and grpc_service and "grpc" not in disabled:
+    # gRPC только через CDN (для Gcore недоступен: origin только HTTP/1.1)
+    if cdn and provider != "gcore" and grpc_service and "grpc" not in disabled:
         proxies.append({
             "name": users.get_config_name("gRPC", label, flag=flag, modes=modes),
             "type": "vless",
@@ -278,7 +328,7 @@ def build_mihomo_proxies(
             "alpn": ["h2"],
             "xhttp-opts": {
                 "path": xhttp_path,
-                "mode": xhttp_mode or "auto",
+                "mode": effective_xhttp_mode(xhttp_mode, provider),
                 "host": domain,
                 "no-grpc-header": True,
                 "x-padding-bytes": "100-1000",
@@ -304,16 +354,16 @@ def build_mihomo_proxies(
                 "uuid": uuid_val,
                 "udp": True,
                 "tls": True,
-                "servername": domain,
+                "servername": cdn_domain,
                 "client-fingerprint": "chrome",
                 "network": "xhttp",
                 "encryption": enc,
                 "alpn": ["h2"],
                 "xhttp-opts": {
                     "path": xhttp_path,
-                    "mode": xhttp_cdn_mode or "auto",
-                    "host": domain,
-                    "no-grpc-header": False,
+                    "mode": effective_xhttp_mode(xhttp_cdn_mode, provider),
+                    "host": cdn_domain,
+                    "no-grpc-header": provider == "gcore",
                     "x-padding-bytes": "100-1000",
                     "reuse-settings": {
                         "max-concurrency": "16-32",
@@ -337,13 +387,13 @@ def build_mihomo_proxies(
                 "uuid": uuid_val,
                 "udp": True,
                 "tls": True,
-                "servername": domain,
+                "servername": cdn_domain,
                 "client-fingerprint": "chrome",
                 "network": "ws",
                 "encryption": enc,
                 "ws-opts": {
                     "path": ws_path,
-                    "headers": {"Host": domain},
+                    "headers": {"Host": cdn_domain},
                 },
             })
 
@@ -596,7 +646,7 @@ def build_user_html_page(
             f'<svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7"/>'
             f'<rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/>'
             f'<rect x="14" y="14" width="3" height="3"/></svg></div></div></div>'
-            f'<div id="cfg{idx}" style="display:none">{url_safe}</div>'
+            f'<div id="cfg{idx}" style="display:none"><!--email_off-->{url_safe}<!--/email_off--></div>'
             f'<div class="qr-wrap" id="qr{idx}"><div class="qr-inner" id="qrc{idx}"></div></div>'
         )
 
@@ -619,7 +669,7 @@ def build_user_html_page(
         all_safe = all_text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         all_configs_html = (
             f'<div class="sec-lbl" style="margin-top:8px">Все конфиги</div>'
-            f'<div class="all-box"><div class="url-text" id="cfgall">{all_safe}</div>'
+            f'<div class="all-box"><div class="url-text" id="cfgall"><!--email_off-->{all_safe}<!--/email_off--></div>'
             f'<div class="btn-row"><button class="btn-primary" onclick="cp(\'cfgall\',this)" '
             f'style="font-size:11px;padding:8px 14px">Копировать всё</button></div></div>'
         )
@@ -697,6 +747,7 @@ def build_user_sub_file(
     if output_dir is None:
         output_dir = SUB_DIR
     os.makedirs(output_dir, exist_ok=True)
+    ensure_sub_assets(output_dir)
     if flag is None:
         flag = users.get_cached_flag()
     if modes is None:
@@ -732,14 +783,18 @@ def build_user_sub_file(
             cdn_hosts = cdn_mod.top_ips(connect_host)
 
     hosts = cdn_hosts or [connect_host]
+    provider = _cdn_provider()
+    gcore_dom = _require_gcore_domain(provider)
+    cdn_domain = gcore_dom if provider == "gcore" else domain
     lines: list[str] = []
     disabled = get_disabled_protocols()
     enc = get_vless_encryption()
-    client_extra_direct = _xhttp_client_extra_json(cdn=False)
-    client_extra_cdn = _xhttp_client_extra_json(cdn=True)
+    client_extra_direct = _xhttp_client_extra_json(cdn=False, provider=provider)
+    client_extra_cdn = _xhttp_client_extra_json(cdn=True, provider=provider)
 
-    # gRPC только через CDN
-    if connect_host != domain and grpc_service and "grpc" not in disabled:
+    # gRPC только через CDN (Gcore не поддерживает gRPC-CDN)
+    if (connect_host != domain and provider != "gcore"
+            and grpc_service and "grpc" not in disabled):
         name_grpc = users.get_config_name("gRPC", label, flag=flag, modes=modes)
         lines.append(generate_grpc_url(
             uuid_val, connect_host, 443, grpc_service, domain, name_grpc,
@@ -751,7 +806,8 @@ def build_user_sub_file(
         name_xhttp = users.get_config_name("XHTTP", label, flag=flag, modes=modes)
         lines.append(generate_xhttp_url(
             uuid_val, server_ip, 443, xhttp_path, domain, name_xhttp,
-            mode=xhttp_mode, extra_json=client_extra_direct, vless_encryption=enc,
+            mode=effective_xhttp_mode(xhttp_mode, provider),
+            extra_json=client_extra_direct, vless_encryption=enc,
         ))
 
     # XHTTP через CDN
@@ -760,8 +816,9 @@ def build_user_sub_file(
         for i, host in enumerate(hosts, 1):
             name = _cdn_name(name_xhttp_cdn, i, host)
             lines.append(generate_xhttp_url(
-                uuid_val, host, 443, xhttp_path, domain, name,
-                mode=xhttp_cdn_mode, extra_json=client_extra_cdn, vless_encryption=enc,
+                uuid_val, host, 443, xhttp_path, cdn_domain, name,
+                mode=effective_xhttp_mode(xhttp_cdn_mode, provider),
+                extra_json=client_extra_cdn, vless_encryption=enc,
             ))
 
     # WS только через CDN
@@ -770,7 +827,7 @@ def build_user_sub_file(
         for i, host in enumerate(hosts, 1):
             name = _cdn_name(name_ws, i, host)
             lines.append(generate_ws_url(
-                uuid_val, host, 443, ws_path_conf, domain, name,
+                uuid_val, host, 443, ws_path_conf, cdn_domain, name,
                 vless_encryption=enc,
             ))
 
@@ -796,7 +853,7 @@ def build_user_sub_file(
         reality_mode, xhttp_path_reality, xhttp_extra_mode,
         disabled, ws_path=ws_path_conf, vless_encryption=enc,
         xhttp_cdn_mode=xhttp_cdn_mode, cdn_hosts=cdn_hosts,
-        flag=flag, modes=modes,
+        flag=flag, modes=modes, provider=provider, gcore_domain=gcore_dom,
     )
     write_sub_yaml(output_dir, label, token, proxies)
 
@@ -866,7 +923,10 @@ def build_qr_url(kind: str) -> str:
             xhttp_path=xhttp_path_reality, xhttp_mode=xhttp_extra_mode,
             extra_json=_xhttp_client_extra_json(),
         )
+    provider = _cdn_provider()
     if kind == "grpc":
+        if provider == "gcore":
+            raise ValueError("gRPC-CDN недоступен для Gcore")
         if not grpc_service:
             raise ValueError("gRPC не настроен (GRPC_SERVICE пуст) — выполните vwn rebuild")
         connect_host = config.connect_host() or domain
@@ -877,6 +937,8 @@ def build_qr_url(kind: str) -> str:
             users.get_config_name("gRPC", label), mode=grpc_mode,
             vless_encryption=enc,
         )
+    gcore_dom = _require_gcore_domain(provider)
+    cdn_domain = gcore_dom if provider == "gcore" else domain
     if kind == "xhttp":
         if not xhttp_direct_enabled():
             raise ValueError(
@@ -884,17 +946,21 @@ def build_qr_url(kind: str) -> str:
             )
         return generate_xhttp_url(
             uuid, ip, 443, xhttp_path or "/xhttp", domain,
-            users.get_config_name("XHTTP", label), mode=xhttp_mode,
-            extra_json=_xhttp_client_extra_json(cdn=False), vless_encryption=enc,
+            users.get_config_name("XHTTP", label),
+            mode=effective_xhttp_mode(xhttp_mode, provider),
+            extra_json=_xhttp_client_extra_json(cdn=False, provider=provider),
+            vless_encryption=enc,
         )
     if kind == "xhttp-cdn":
         connect_host = config.connect_host() or domain
         if connect_host == domain:
             raise ValueError("CDN не включён (connect_host == domain)")
         return generate_xhttp_url(
-            uuid, connect_host, 443, xhttp_path or "/xhttp", domain,
-            users.get_config_name("XHTTP-CDN", label), mode=xhttp_cdn_mode or "auto",
-            extra_json=_xhttp_client_extra_json(cdn=True), vless_encryption=enc,
+            uuid, connect_host, 443, xhttp_path or "/xhttp", cdn_domain,
+            users.get_config_name("XHTTP-CDN", label),
+            mode=effective_xhttp_mode(xhttp_cdn_mode, provider),
+            extra_json=_xhttp_client_extra_json(cdn=True, provider=provider),
+            vless_encryption=enc,
         )
     if kind == "ws":
         ws_path = config.vwn_conf_get("WS_PATH")
@@ -904,7 +970,7 @@ def build_qr_url(kind: str) -> str:
         if connect_host == domain:
             raise ValueError("WS публикуется только через CDN (CDN не включён)")
         return generate_ws_url(
-            uuid, connect_host, 443, ws_path, domain,
+            uuid, connect_host, 443, ws_path, cdn_domain,
             users.get_config_name("WS", label), vless_encryption=enc,
         )
     raise ValueError(f"Неизвестный тип QR: {kind}")
@@ -963,6 +1029,7 @@ def rebuild_all_sub_files(
         return 0
 
     write_sub_map(config.NGINX_CONF_DIR)
+    ensure_sub_assets(output_dir)
     flag = users.get_cached_flag()
     modes = users.get_active_modes_suffix()
     connect_host = domain

@@ -1243,3 +1243,246 @@ def test_ensure_warp_ready_starts_stopped_warp_and_continues(monkeypatch):
 
     assert tunnel_menu._ensure_warp_ready() is True
     assert started == [1]
+
+
+def test_protocols_menu_gcore_restricts_xhttp_modes(monkeypatch):
+    import types
+    from vwn.core import config
+    from vwn.modules import sub as sub_mod, xray
+    from vwn.tui import protocols_menu
+
+    config.vwn_conf_set("CDN_PROVIDER", "gcore")
+    config.vwn_conf_set("XHTTP_MODE", "auto")
+    config.vwn_conf_set("XHTTP_CDN_MODE", "auto")
+    buf = _console_buf(monkeypatch, protocols_menu)
+    monkeypatch.setattr(protocols_menu, "wait_key", lambda: None)
+    monkeypatch.setattr(
+        protocols_menu, "shell",
+        types.SimpleNamespace(
+            services_active=lambda names: {n: False for n in names}))
+    monkeypatch.setattr(xray, "read_grpc_xhttp_info", lambda: {
+        "domain": "vpn.example.com", "stub_url": "https://example.com/",
+        "grpc_service": "svc", "grpc_mode": "gun", "xhttp_path": "/x",
+        "xhttp_mode": "auto", "xhttp_cdn_mode": "auto", "ws_path": "/ws",
+        "uuid": "11111111-1111-1111-1111-111111111111"})
+    monkeypatch.setattr(xray, "read_vless_encryption",
+                        lambda: {"enabled": False})
+    monkeypatch.setattr(sub_mod, "get_disabled_protocols", lambda: set())
+    it = iter(["8", "9", "0"])
+    monkeypatch.setattr(builtins, "input", lambda *a: next(it))
+    protocols_menu.manage_grpc_xhttp()
+    out = buf.getvalue()
+    assert "packet-up" in out
+    assert "gcore" in out.lower()
+    assert "stream-one" not in out and "stream-up" not in out
+    assert "сохранённое значение не меняется" in out
+    assert config.vwn_conf_get("XHTTP_MODE") == "auto"
+    assert config.vwn_conf_get("XHTTP_CDN_MODE") == "auto"
+
+
+def test_cdn_menu_gcore_actions_with_mocks(monkeypatch):
+    from vwn.core import config
+    from vwn.modules import gcore_cdn
+    from vwn.tui import cdn_menu
+
+    config.vwn_conf_set("GCORE_API_KEY", "TOK")
+    config.vwn_conf_set("GCORE_DOMAIN", "cdn.example.com")
+    buf = _console_buf(monkeypatch, cdn_menu)
+    monkeypatch.setattr(cdn_menu, "wait_key", lambda: None)
+    monkeypatch.setattr(
+        cdn_menu, "confirm",
+        lambda text="", *a, **k: not str(text).startswith("Задать"))
+    monkeypatch.setattr(cdn_menu, "ask_list", lambda *a, **k: "manual")
+    monkeypatch.setattr(cdn_menu, "run_task", lambda title, fn: fn())
+
+    calls = []
+    monkeypatch.setattr(gcore_cdn, "setup", lambda dom, **kw: (
+        calls.append(("setup", dom, kw)) or {"paused": False}))
+    monkeypatch.setattr(gcore_cdn, "resume", lambda dom, **kw: (
+        calls.append(("resume", dom, kw)) or {"paused": False}))
+    monkeypatch.setattr(gcore_cdn, "retry_certificate", lambda dom, **kw: (
+        calls.append(("retry", dom, kw)) or {"paused": False}))
+    monkeypatch.setattr(gcore_cdn, "return_to_cloudflare", lambda: calls.append(
+        ("return", None, {})))
+    monkeypatch.setattr(gcore_cdn, "teardown", lambda dom, **kw: (
+        calls.append(("teardown", dom, kw)) or {}))
+    monkeypatch.setattr(gcore_cdn, "status", lambda: {
+        "provider": "gcore", "domain": "cdn.example.com",
+        "stage": "ssl_pending", "active": False,
+        "origin_group_id": 10, "resource_id": 20,
+        "ssl": {"mode": "le", "status": "pending", "le_id": 555},
+        "dns": {"mode": "manual", "status": "applied"},
+        "edge_ip": ""})
+
+    it = iter(["cdn.example.com"])
+    monkeypatch.setattr(builtins, "input", lambda *a: next(it))
+    cdn_menu._gcore_master()
+    assert calls and calls[-1][0] == "setup"
+    setup_kw = calls[-1][2]
+    assert setup_kw["dns_mode"] == "manual"
+    assert callable(setup_kw["confirm"]) and callable(setup_kw["progress"])
+
+    cdn_menu._gcore_status_resume()
+    assert calls[-1][0] == "resume"
+    assert callable(calls[-1][2]["confirm"])
+    assert calls[-1][2]["dns_mode"] == "manual"
+
+    cdn_menu._gcore_retry_cert()
+    assert calls[-1][0] == "retry"
+    assert callable(calls[-1][2]["confirm"])
+
+    cdn_menu._gcore_return_cf()
+    assert calls[-1][0] == "return"
+
+    cdn_menu._gcore_teardown()
+    assert calls[-1][0] == "teardown"
+    assert calls[-1][1] == "cdn.example.com"
+    assert callable(calls[-1][2]["confirm"])
+    status_out = buf.getvalue()
+    assert "ssl_pending" in status_out
+    assert "LE-сертификат ещё выпускается" in status_out
+
+
+def test_cdn_menu_gcore_token_prompt_getpass(monkeypatch):
+    from vwn.core import config
+    from vwn.modules import gcore_cdn
+    from vwn.tui import cdn_menu
+
+    config.vwn_conf_del("GCORE_API_KEY")
+    _console_buf(monkeypatch, cdn_menu)
+    monkeypatch.setattr(cdn_menu.getpass, "getpass",
+                        lambda prompt="": "SECRET_TOKEN")
+    assert cdn_menu._gcore_ensure_token() is True
+    assert config.vwn_conf_get("GCORE_API_KEY") == "SECRET_TOKEN"
+
+
+def test_cdn_menu_render_shows_provider_gcore(monkeypatch):
+    from vwn.core import config
+    from vwn.modules import cdn
+    from vwn.tui import cdn_menu
+
+    class Stop(Exception):
+        pass
+
+    config.vwn_conf_set("GCORE_DOMAIN", "cdn.example.com")
+    buf = _console_buf(monkeypatch, cdn_menu)
+    monkeypatch.setattr(cdn, "init_sources", lambda: None)
+    monkeypatch.setattr(cdn, "status", lambda: {
+        "mode": "auto_scan", "ip": "5.5.5.5", "ping_ms": "10",
+        "watcher": True, "found_count": 2, "provider": "gcore"})
+    monkeypatch.setattr(builtins, "input",
+                        lambda *a: (_ for _ in ()).throw(Stop()))
+    with pytest.raises(Stop):
+        cdn_menu.manage_cdn()
+    out = buf.getvalue()
+    assert "gcore" in out and "cdn.example.com" in out
+
+
+def test_cdn_menu_edit_found_uses_provider_file(monkeypatch):
+    from vwn.core import config
+    from vwn.modules import cdn
+    from vwn.tui import cdn_menu
+
+    class Stop(Exception):
+        pass
+
+    edited = []
+    monkeypatch.setattr(cdn, "init_sources", lambda: None)
+    monkeypatch.setattr(cdn, "status", lambda: {
+        "mode": "auto_scan", "ip": "5.5.5.5", "ping_ms": "",
+        "watcher": False, "found_count": 0, "provider": "gcore"})
+    monkeypatch.setattr(cdn, "_provider_found_file",
+                        lambda prov=None: "/tmp/cdn_found_gcore.txt")
+    monkeypatch.setattr(cdn_menu, "edit_list_in_editor",
+                        lambda path: edited.append(path))
+    monkeypatch.setattr(cdn_menu, "wait_key", lambda: None)
+    _console_buf(monkeypatch, cdn_menu)
+    it = iter(["16", "0"])
+    monkeypatch.setattr(builtins, "input", lambda *a: next(it))
+    cdn_menu.manage_cdn()
+    assert edited == ["/tmp/cdn_found_gcore.txt"]
+
+
+def test_cdn_menu_gcore_master_partial_cert_paths(monkeypatch):
+    from vwn.core import config
+    from vwn.tui import cdn_menu
+
+    config.vwn_conf_set("GCORE_API_KEY", "TOK")
+    config.vwn_conf_set("GCORE_DOMAIN", "cdn.example.com")
+    buf = _console_buf(monkeypatch, cdn_menu)
+    calls = []
+    monkeypatch.setattr(cdn_menu, "wait_key", lambda: None)
+    monkeypatch.setattr(cdn_menu, "confirm", lambda text="", *a, **k: True)
+    monkeypatch.setattr(cdn_menu, "ask_list", lambda *a, **k: "Gcore DNS API (авто)")
+    monkeypatch.setattr(cdn_menu, "run_task",
+                        lambda title, fn: calls.append(title))
+    it = iter(["cdn.example.com", "/tmp/cert.pem", ""])
+    monkeypatch.setattr(builtins, "input", lambda *a: next(it))
+    cdn_menu._gcore_master()
+    assert calls == []
+    assert "оба пути" in buf.getvalue()
+
+
+def test_cdn_menu_gcore_change_token_getpass_no_leak(monkeypatch):
+    from vwn.core import config
+    from vwn.tui import cdn_menu
+
+    config.vwn_conf_set("GCORE_API_KEY", "OLD_TOKEN")
+    buf = _console_buf(monkeypatch, cdn_menu)
+    monkeypatch.setattr(cdn_menu, "wait_key", lambda: None)
+    monkeypatch.setattr(cdn_menu.getpass, "getpass",
+                        lambda prompt="": "NEW_SECRET_TOKEN")
+    cdn_menu._gcore_change_token()
+    assert config.vwn_conf_get("GCORE_API_KEY") == "NEW_SECRET_TOKEN"
+    out = buf.getvalue()
+    assert "Токен Gcore обновлён" in out
+    assert "NEW_SECRET_TOKEN" not in out and "OLD_TOKEN" not in out
+
+
+def test_gcore_status_shows_a_record_and_spof_warning(monkeypatch):
+    from vwn.modules import gcore_cdn
+    from vwn.tui import cdn_menu
+
+    buf = _console_buf(monkeypatch, cdn_menu)
+    monkeypatch.setattr(cdn_menu, "wait_key", lambda: None)
+    monkeypatch.setattr(cdn_menu, "confirm", lambda *a, **k: False)
+    monkeypatch.setattr(gcore_cdn, "status", lambda: {
+        "provider": "gcore", "domain": "cdn.example.com",
+        "stage": "active", "active": True,
+        "origin_group_id": 10, "resource_id": 20,
+        "ssl": {"mode": "le", "status": "active", "le_id": 555},
+        "dns": {"mode": "gcore", "status": "applied", "zone": "cdn.example.com",
+                "record_type": "a", "managed_ip": "5.5.5.5",
+                "target": "cl-test.gcorecdn.com"},
+        "record_type": "a", "managed_ip": "5.5.5.5",
+        "dns_target": "cl-test.gcorecdn.com",
+        "edge_ip": "5.5.5.5"})
+    cdn_menu._gcore_status_resume()
+    out = buf.getvalue()
+    assert "запись: A 5.5.5.5" in out
+    assert "pinned A" in out and "SPoF" in out
+
+
+def test_cdn_menu_gcore_rollback_action_with_confirm(monkeypatch):
+    from vwn.core import config
+    from vwn.modules import gcore_cdn
+    from vwn.tui import cdn_menu
+
+    config.vwn_conf_set("GCORE_API_KEY", "TOK")
+    _console_buf(monkeypatch, cdn_menu)
+    monkeypatch.setattr(cdn_menu, "wait_key", lambda: None)
+    seen_confirms = []
+    monkeypatch.setattr(cdn_menu, "confirm",
+                        lambda text="", *a, **k: seen_confirms.append(text) or True)
+    monkeypatch.setattr(cdn_menu, "run_task", lambda title, fn: fn())
+    calls = []
+    monkeypatch.setattr(gcore_cdn, "status", lambda: {
+        "provider": "gcore", "domain": "cdn.example.com",
+        "stage": "active", "active": True, "dns": {}})
+    monkeypatch.setattr(
+        gcore_cdn, "rollback_to_cname",
+        lambda dom, **kw: calls.append((dom, kw)) or {"record_type": "cname"})
+    cdn_menu._gcore_rollback_cname()
+    assert calls and calls[0][0] == "cdn.example.com"
+    assert callable(calls[0][1]["confirm"])
+    assert seen_confirms and "rollback" in seen_confirms[0]

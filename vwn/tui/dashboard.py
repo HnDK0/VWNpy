@@ -38,7 +38,8 @@ def dashboard() -> None:
 
     cdn = _cdn_status(watcher=states.get("vwn-cdn-watch.timer", False))
     dmode = cdn["mode"]
-    cdn_info = f"[bright_green]{dmode}[/]"
+    provider = cdn.get("provider", "cloudflare")
+    cdn_info = f"[cyan]{provider}[/] [bright_green]{dmode}[/]"
     if cdn["ip"]:
         cdn_info += f" | [cyan]{cdn['ip']}[/]"
         if cdn["ping_ms"]:
@@ -56,7 +57,11 @@ def dashboard() -> None:
     ssl = cert_days()
     subs = sub_status()
     lines.append(f"[bold]CDN:[/] {cdn_info}    [bold]SSL:[/] {ssl}    [bold]Подписки:[/] {subs}")
-    lines.append(f"[bold]Домен:[/] [cyan]{domain}[/] ([blue]{server_ip}[/])")
+    domain_line = f"[bold]Домен:[/] [cyan]{domain}[/] ([blue]{server_ip}[/])"
+    if provider == "gcore":
+        gdom = config.vwn_conf_get("GCORE_DOMAIN") or "-"
+        domain_line += f"    [bold]Gcore-домен:[/] [cyan]{gdom}[/]"
+    lines.append(domain_line)
 
     warp = _warp_status()
     ws = onoff(warp["active"])

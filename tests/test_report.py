@@ -248,3 +248,19 @@ def test_report_masks_paths_in_logs(stack):
     assert p["xhttp_path"] not in txt
     assert p["grpc_service"] not in txt
     assert ws_path not in txt
+
+
+def test_report_conf_shows_provider_and_masks_gcore_token(tmp_path):
+    xd = tmp_path / "xray"
+    xd.mkdir()
+    (xd / "vwn.conf").write_text(
+        "DOMAIN=vpn.example.com\nCDN_PROVIDER=gcore\n"
+        "GCORE_DOMAIN=cdn.example.com\n"
+        "GCORE_API_KEY=SECRET_GCORE_TOKEN\n",
+        encoding="utf-8")
+    (tmp_path / "xray.conf").write_text("server {}\n", encoding="utf-8")
+    txt = _run(tmp_path)
+    assert "CDN_PROVIDER=gcore" in txt
+    assert "GCORE_DOMAIN=cdn.example.com" in txt
+    assert "SECRET_GCORE_TOKEN" not in txt
+    assert "GCORE_API_KEY=<set>" in txt

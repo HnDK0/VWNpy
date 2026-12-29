@@ -1,6 +1,7 @@
 import base64
 import os
 import re
+from urllib.parse import unquote
 
 import pytest
 
@@ -135,8 +136,46 @@ def test_build_user_html_page(tmp_path):
     html = out.read_text(encoding="utf-8")
     assert "user1" in html
     assert "vpn.example.com" in html
+    assert "email_off" in html
     assert "vless://abc@1.2.3.4:443?security=reality#test" in html
     assert "user1_TOKEN1.yaml" in html
+
+
+def test_user_page_template_no_external_deps_email_off_and_copy_fallback(
+        tmp_path):
+    tpl = os.path.join(os.path.dirname(sub.__file__), "..", "data",
+                       "user_page.html")
+    out = tmp_path / "out.html"
+    sub.build_user_html_page(
+        tpl, str(out),
+        "uuuuuuuu-uuuu-uuuu-uuuu-uuuuuuuuuuuu", "user1",
+        "https://vpn.example.com/sub/user1_TOKEN1.txt",
+        ["vless://abc@5.5.5.5:443?security=reality#test"],
+        sub_yaml_url="https://vpn.example.com/sub/user1_TOKEN1.yaml",
+        domain="vpn.example.com", server_ip="5.5.5.5",
+    )
+    html = out.read_text(encoding="utf-8")
+    assert "<!--email_off-->" in html and "<!--/email_off-->" in html
+    assert "vless://abc@5.5.5.5:443" in html
+    assert "/sub/qrcode.min.js" in html
+    assert "cdnjs.cloudflare.com" not in html
+    assert "fonts.googleapis.com" not in html
+    assert "DM Sans" not in html and "DM Mono" not in html
+    assert "execCommand" in html and "_manualCopy" in html
+    assert "innerText" not in html
+    assert "isSecureContext" in html and "preventScroll" in html
+    assert "QR недоступен" in html
+
+
+def test_ensure_sub_assets_copies_qrcode(tmp_path):
+    sub.ensure_sub_assets(str(tmp_path))
+    target = tmp_path / "qrcode.min.js"
+    assert target.is_file()
+    text = target.read_text(encoding="utf-8")
+    assert "QRCode" in text and "MIT" in text
+    # повторный вызов не падает и файл на месте
+    sub.ensure_sub_assets(str(tmp_path))
+    assert target.is_file()
 
 
 def test_build_user_sub_file(conf, tmp_path, monkeypatch):
@@ -684,3 +723,142 @@ def test_cli_sub_rebuild_strict_error_is_click_exception(
     assert r.exit_code != 0
     assert "SERVER_IP" in r.output
     assert "Traceback" not in r.output
+
+
+def test_cli_sub_xhttp_direct_error_is_click_exception(conf, monkeypatch):
+    from click.testing import CliRunner
+    from vwn import cli as vcli
+    monkeypatch.setattr(
+        sub, "rebuild_all_sub_files",
+        lambda *a, **k: (_ for _ in ()).throw(
+            RuntimeError("GCORE_DOMAIN не задан")))
+    config.vwn_conf_set("XHTTP_DIRECT", "off")
+    r = CliRunner().invoke(vcli.cli, ["sub", "xhttp-direct", "on"])
+    assert r.exit_code != 0
+    assert "GCORE_DOMAIN" in r.output
+    assert "Traceback" not in r.output
+    assert config.vwn_conf_get("XHTTP_DIRECT") == "off"
+    config.vwn_conf_del("XHTTP_DIRECT")
+    r2 = CliRunner().invoke(vcli.cli, ["sub", "xhttp-direct", "on"])
+    assert r2.exit_code != 0
+    assert config.vwn_conf_get("XHTTP_DIRECT") is None
+
+
+# ── Gcore CDN: GCORE_DOMAIN, packet-up, noGRPCHeader ──────────────
+
+def _gcore_conf(conf, monkeypatch):
+    from vwn.modules import cdn
+    monkeypatch.setattr(cdn, "provider", lambda: "gcore")
+    config.vwn_conf_set("CDN_PROVIDER", "gcore")
+    config.vwn_conf_set("GCORE_DOMAIN", "cdn.example.com")
+    config.vwn_conf_set("XHTTP_MODE", "stream-one")
+    config.vwn_conf_set("XHTTP_CDN_MODE", "stream-up")
+    config.vwn_conf_set("REALITY_DEST", "vpn.example.com:443")
+    config.vwn_conf_set("WS_PATH", "/ws")
+    (conf / "connect_host").write_text("5.5.5.5", encoding="utf-8")
+
+
+def _part_qs(line):
+    from urllib.parse import parse_qs, urlsplit
+    return parse_qs(urlsplit(line.split("#", 1)[0]).query)
+
+
+def test_sub_gcore_links_and_yaml(conf, monkeypatch):
+    import json
+    _gcore_conf(conf, monkeypatch)
+    sub.build_user_sub_file(
+        "550e8400-e29b-41d4-a716-446655440000", "user1", "TOKEN1",
+        "vpn.example.com", "1.2.3.4", output_dir=str(conf))
+    decoded = base64.b64decode((conf / "user1_TOKEN1.txt").read_text()).decode()
+    lines = decoded.splitlines()
+    assert not [l for l in lines if "type=grpc" in l]
+    xhttp_cdn = [l for l in lines if "type=xhttp" in l and "VL-XHTTP-CDN" in unquote(l)]
+    assert len(xhttp_cdn) == 1
+    q = _part_qs(xhttp_cdn[0])
+    assert q["mode"] == ["packet-up"]
+    assert q["host"] == ["cdn.example.com"]
+    assert q["sni"] == ["cdn.example.com"]
+    assert "5.5.5.5:443" in xhttp_cdn[0]
+    assert json.loads(q["extra"][0])["noGRPCHeader"] is True
+
+    direct = [l for l in lines if "type=xhttp" in l and "VL-XHTTP-CDN" not in unquote(l)]
+    assert len(direct) == 1
+    qd = _part_qs(direct[0])
+    assert qd["mode"] == ["packet-up"]
+    assert qd["host"] == ["vpn.example.com"]
+    assert "1.2.3.4:443" in direct[0]
+    assert json.loads(qd["extra"][0])["noGRPCHeader"] is True
+
+    ws = [l for l in lines if "type=ws" in l]
+    assert len(ws) == 1
+    qw = _part_qs(ws[0])
+    assert qw["host"] == ["cdn.example.com"]
+    assert qw["sni"] == ["cdn.example.com"]
+    assert "5.5.5.5:443" in ws[0]
+
+    reality = [l for l in lines if "security=reality" in l]
+    assert len(reality) == 1
+    assert "1.2.3.4:443" in reality[0]
+    assert "sni=vpn.example.com" in reality[0]
+
+    # сохранённые режимы не мутированы
+    assert config.vwn_conf_get("XHTTP_MODE") == "stream-one"
+    assert config.vwn_conf_get("XHTTP_CDN_MODE") == "stream-up"
+
+    yaml_text = (conf / "user1_TOKEN1.yaml").read_text(encoding="utf-8")
+    assert 'servername: "cdn.example.com"' in yaml_text
+    assert yaml_text.count('servername: "cdn.example.com"') == 2  # XHTTP-CDN + WS
+    # packet-up и no-grpc-header должны быть и у direct, и у CDN-XHTTP
+    assert yaml_text.count("mode: packet-up") == 2
+    assert yaml_text.count("no-grpc-header: true") == 2
+    assert "network: grpc" not in yaml_text
+    assert 'host: "cdn.example.com"' in yaml_text
+    assert 'host: "vpn.example.com"' in yaml_text  # direct XHTTP
+    assert 'servername: "vpn.example.com"' in yaml_text
+
+
+def test_sub_gcore_requires_domain(conf, monkeypatch):
+    from vwn.modules import cdn
+    monkeypatch.setattr(cdn, "provider", lambda: "gcore")
+    config.vwn_conf_set("CDN_PROVIDER", "gcore")
+    config.vwn_conf_del("GCORE_DOMAIN")
+    (conf / "connect_host").write_text("5.5.5.5", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="GCORE_DOMAIN"):
+        sub.build_user_sub_file(
+            "550e8400-e29b-41d4-a716-446655440000", "user1", "TOKEN1",
+            "vpn.example.com", "1.2.3.4", output_dir=str(conf))
+
+
+def test_sub_cloudflare_golden_unchanged(conf, tmp_path):
+    (conf / "connect_host").write_text("1.1.1.1", encoding="utf-8")
+    sub.build_user_sub_file(
+        "550e8400-e29b-41d4-a716-446655440000", "user1", "TOKEN1",
+        "vpn.example.com", "1.2.3.4", output_dir=str(conf))
+    decoded = base64.b64decode((conf / "user1_TOKEN1.txt").read_text()).decode()
+    lines = decoded.splitlines()
+    assert len([l for l in lines if "type=grpc" in l]) == 1
+    cdn_xhttp = [l for l in lines if "type=xhttp" in l and "VL-XHTTP-CDN" in unquote(l)]
+    q = _part_qs(cdn_xhttp[0])
+    assert q["mode"] == ["auto"]
+    assert q["host"] == ["vpn.example.com"]
+    assert "1.1.1.1:443" in cdn_xhttp[0]
+    import json
+    assert json.loads(q["extra"][0])["noGRPCHeader"] is False
+    direct = [l for l in lines if "type=xhttp" in l and "VL-XHTTP-CDN" not in unquote(l)]
+    qd = _part_qs(direct[0])
+    assert json.loads(qd["extra"][0])["noGRPCHeader"] is True
+
+
+def test_sub_gcore_qr_and_grpc_rejected(conf, monkeypatch):
+    _gcore_conf(conf, monkeypatch)
+    url = sub.build_qr_url("xhttp-cdn")
+    q = _part_qs(url)
+    assert q["host"] == ["cdn.example.com"]
+    assert q["mode"] == ["packet-up"]
+    with pytest.raises(ValueError, match="Gcore"):
+        sub.build_qr_url("grpc")
+    config.vwn_conf_del("GCORE_DOMAIN")
+    with pytest.raises(ValueError, match="Gcore"):
+        sub.build_qr_url("grpc")
+    with pytest.raises(RuntimeError, match="GCORE_DOMAIN"):
+        sub.build_qr_url("xhttp-cdn")

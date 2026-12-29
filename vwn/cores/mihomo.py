@@ -585,8 +585,9 @@ def _render_nginx(params: ProvisionParams) -> None:
                        xray.nginx_grpc_location(grpc_service,
                                                 config.XRAY_GRPC_PORT)),
         XHTTP_LOCATION=("" if "xhttp" in disabled else
-                        xray.nginx_xhttp_location(xhttp_path,
-                                                  config.XRAY_XHTTP_PORT)),
+                        xray.nginx_xhttp_location(
+                            xhttp_path, config.XRAY_XHTTP_PORT,
+                            provider=xray._cdn_provider())),
         XRAY_GRPC_PORT=config.XRAY_GRPC_PORT,
         XRAY_XHTTP_PORT=config.XRAY_XHTTP_PORT,
     )

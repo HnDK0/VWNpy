@@ -243,7 +243,7 @@ def qr(type):
 
     try:
         url = sub.build_qr_url(type)
-    except ValueError as exc:
+    except (ValueError, RuntimeError) as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(sub.render_qr(url))
 
@@ -352,8 +352,16 @@ def sub_xhttp_direct(action):
             raise click.ClickException(
                 "CDN не включён: выключение direct-XHTTP оставит подписку без XHTTP"
             )
+    old_direct = vwn_cfg.vwn_conf_get("XHTTP_DIRECT")
     vwn_cfg.vwn_conf_set("XHTTP_DIRECT", action)
-    sub_mod.rebuild_all_sub_files()
+    try:
+        sub_mod.rebuild_all_sub_files()
+    except RuntimeError as exc:
+        if old_direct is None:
+            vwn_cfg.vwn_conf_del("XHTTP_DIRECT")
+        else:
+            vwn_cfg.vwn_conf_set("XHTTP_DIRECT", old_direct)
+        raise click.ClickException(str(exc)) from exc
     click.echo(f"XHTTP direct: {action}")
 
 

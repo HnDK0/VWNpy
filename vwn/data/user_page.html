@@ -7,7 +7,6 @@
 <meta name="referrer" content="no-referrer">
 <title>{{PAGE_TITLE}}</title>
 <style>
-@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600&family=DM+Mono:wght@400;500&display=swap');
 *{box-sizing:border-box;margin:0;padding:0}
 
 /* ── THEMES ── */
@@ -40,7 +39,7 @@
   --shadow:0 1px 3px rgba(0,0,0,.4);
 }
 
-body{font-family:'DM Sans',sans-serif;background:var(--bg);color:var(--text);min-height:100vh;padding-bottom:80px;transition:background .2s,color .2s}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;background:var(--bg);color:var(--text);min-height:100vh;padding-bottom:80px;transition:background .2s,color .2s}
 
 /* ── HEADER ── */
 .hdr{background:var(--surface);border-bottom:1px solid var(--border);padding:16px 18px;position:sticky;top:0;z-index:20;box-shadow:var(--shadow)}
@@ -48,29 +47,29 @@ body{font-family:'DM Sans',sans-serif;background:var(--bg);color:var(--text);min
 .hdr-icon{width:36px;height:36px;border-radius:10px;background:var(--accent-dim);border:1px solid var(--accent-border);display:flex;align-items:center;justify-content:center;flex-shrink:0}
 .hdr-icon svg{width:17px;height:17px;stroke:var(--accent);fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 .hdr-name{font-size:15px;font-weight:600;letter-spacing:-.02em;color:var(--text)}
-.hdr-status{margin-left:auto;background:var(--green-dim);color:var(--green-text);font-size:10px;font-weight:600;padding:3px 10px;border-radius:20px;letter-spacing:.06em;font-family:'DM Mono',monospace}
+.hdr-status{margin-left:auto;background:var(--green-dim);color:var(--green-text);font-size:10px;font-weight:600;padding:3px 10px;border-radius:20px;letter-spacing:.06em;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace}
 .theme-toggle{margin-left:8px;background:var(--surface2);border:1px solid var(--border);border-radius:8px;width:30px;height:30px;display:flex;align-items:center;justify-content:center;cursor:pointer;color:var(--muted);font-size:14px;line-height:1;transition:background .15s}
 .theme-toggle:hover{background:var(--border)}
 .proto-tags{display:flex;gap:5px;flex-wrap:wrap}
-.proto-tag{background:var(--accent-dim);color:var(--accent-text);font-size:10px;font-weight:600;padding:3px 8px;border-radius:5px;letter-spacing:.05em;font-family:'DM Mono',monospace;border:1px solid var(--accent-border)}
+.proto-tag{background:var(--accent-dim);color:var(--accent-text);font-size:10px;font-weight:600;padding:3px 8px;border-radius:5px;letter-spacing:.05em;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace;border:1px solid var(--accent-border)}
 
 /* ── SUBSCRIPTION HERO ── */
 .sub-hero{padding:16px 18px;background:var(--surface);border-bottom:1px solid var(--border)}
 .sub-lbl{font-size:10px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.1em;margin-bottom:8px}
 .sub-url-box{background:var(--accent-dim);border:1.5px solid var(--accent-border);border-radius:10px;padding:11px 14px;margin-bottom:10px;cursor:pointer;position:relative;overflow:hidden}
 .sub-url-box::after{content:'';position:absolute;right:0;top:0;bottom:0;width:40px;background:linear-gradient(to right,transparent,var(--accent-dim));pointer-events:none}
-.sub-url-text{font-family:'DM Mono',monospace;font-size:11.5px;color:var(--accent-text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block;padding-right:20px}
+.sub-url-text{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace;font-size:11.5px;color:var(--accent-text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block;padding-right:20px}
 .sub-row{display:flex;gap:8px}
-.btn-primary{background:var(--accent);color:#fff;border:none;padding:9px 18px;border-radius:8px;font-size:12px;font-weight:600;font-family:'DM Sans',sans-serif;cursor:pointer;display:flex;align-items:center;gap:6px;letter-spacing:.01em;transition:opacity .15s,transform .1s;flex:1;justify-content:center}
+.btn-primary{background:var(--accent);color:#fff;border:none;padding:9px 18px;border-radius:8px;font-size:12px;font-weight:600;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;cursor:pointer;display:flex;align-items:center;gap:6px;letter-spacing:.01em;transition:opacity .15s,transform .1s;flex:1;justify-content:center}
 .btn-primary:active{transform:scale(.97);opacity:.9}
-.btn-secondary{background:var(--surface);color:var(--muted);border:1px solid var(--border2);padding:9px 14px;border-radius:8px;font-size:12px;font-weight:600;font-family:'DM Sans',sans-serif;cursor:pointer;display:flex;align-items:center;gap:5px;transition:background .15s,transform .1s;white-space:nowrap}
+.btn-secondary{background:var(--surface);color:var(--muted);border:1px solid var(--border2);padding:9px 14px;border-radius:8px;font-size:12px;font-weight:600;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;cursor:pointer;display:flex;align-items:center;gap:5px;transition:background .15s,transform .1s;white-space:nowrap}
 .btn-secondary:active{transform:scale(.97)}
 .btn-secondary:hover{background:var(--surface2)}
 
 /* ── TABS ── */
 .tabs{display:flex;gap:0;padding:0 18px;border-bottom:1px solid var(--border);background:var(--surface);overflow-x:auto;scrollbar-width:none}
 .tabs::-webkit-scrollbar{display:none}
-.tab{padding:11px 14px;font-size:11px;font-weight:600;font-family:'DM Sans',sans-serif;color:var(--muted);background:none;border:none;border-bottom:2px solid transparent;cursor:pointer;white-space:nowrap;letter-spacing:.04em;text-transform:uppercase;transition:color .15s,border-color .15s}
+.tab{padding:11px 14px;font-size:11px;font-weight:600;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:var(--muted);background:none;border:none;border-bottom:2px solid transparent;cursor:pointer;white-space:nowrap;letter-spacing:.04em;text-transform:uppercase;transition:color .15s,border-color .15s}
 .tab:hover{color:var(--text)}
 .tab.active{color:var(--accent);border-bottom-color:var(--accent)}
 
@@ -97,7 +96,7 @@ body{font-family:'DM Sans',sans-serif;background:var(--bg);color:var(--text);min
 .cfg-icon.ws svg{stroke:var(--ws-icon)}
 .cfg-info{flex:1;min-width:0}
 .cfg-name{font-size:12.5px;font-weight:600;color:var(--text);margin-bottom:2px}
-.cfg-host{font-size:10.5px;color:var(--muted);font-family:'DM Mono',monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:flex;align-items:baseline;gap:6px}.cfg-cdn-badge{flex-shrink:0;font-size:9.5px;font-weight:600;font-family:'DM Mono',monospace;color:var(--blue);background:var(--blue-dim);border:1px solid color-mix(in srgb,var(--blue) 25%,transparent);border-radius:4px;padding:1px 5px;letter-spacing:.02em}
+.cfg-host{font-size:10.5px;color:var(--muted);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:flex;align-items:baseline;gap:6px}.cfg-cdn-badge{flex-shrink:0;font-size:9.5px;font-weight:600;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace;color:var(--blue);background:var(--blue-dim);border:1px solid color-mix(in srgb,var(--blue) 25%,transparent);border-radius:4px;padding:1px 5px;letter-spacing:.02em}
 .cfg-btns{display:flex;gap:5px;flex-shrink:0}
 .icon-btn{width:28px;height:28px;border-radius:7px;background:var(--surface2);border:1px solid var(--border);display:flex;align-items:center;justify-content:center;cursor:pointer;transition:background .15s,transform .1s;color:var(--muted)}
 .icon-btn:active{transform:scale(.92)}
@@ -106,7 +105,7 @@ body{font-family:'DM Sans',sans-serif;background:var(--bg);color:var(--text);min
 
 /* ── ALL CONFIGS BLOCK ── */
 .all-box{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:12px 14px;margin-bottom:8px}
-.all-box .url-text{font-family:'DM Mono',monospace;font-size:10px;color:var(--text);background:var(--surface2);border:1px solid var(--border);border-radius:7px;padding:10px;max-height:130px;overflow-y:auto;white-space:pre-wrap;word-break:break-all;margin-bottom:10px;scrollbar-width:thin;scrollbar-color:var(--border) transparent;line-height:1.6}
+.all-box .url-text{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace;font-size:10px;color:var(--text);background:var(--surface2);border:1px solid var(--border);border-radius:7px;padding:10px;max-height:130px;overflow-y:auto;white-space:pre-wrap;word-break:break-all;margin-bottom:10px;scrollbar-width:thin;scrollbar-color:var(--border) transparent;line-height:1.6}
 .all-box .btn-row{display:flex;gap:8px}
 
 /* ── QR AREA ── */
@@ -126,19 +125,19 @@ body{font-family:'DM Sans',sans-serif;background:var(--bg);color:var(--text);min
 .app-platform{font-size:10.5px;color:var(--muted);margin-left:auto;text-align:right}
 .app-steps{list-style:none;font-size:11px;color:var(--muted);line-height:1.75;padding-left:2px}
 .app-steps li{display:flex;gap:6px}
-.app-steps li::before{content:attr(data-n)".";color:var(--accent);font-weight:600;flex-shrink:0;font-family:'DM Mono',monospace}
+.app-steps li::before{content:attr(data-n)".";color:var(--accent);font-weight:600;flex-shrink:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace}
 .app-note{font-size:10.5px;color:var(--amber);background:var(--amber-dim);border:1px solid color-mix(in srgb,var(--amber) 20%,transparent);border-radius:6px;padding:6px 8px;margin-bottom:8px;line-height:1.5}
 
 .kv-card{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:12px 14px;margin-bottom:8px}
 .kv-head{display:flex;align-items:center;gap:6px;margin-bottom:8px}
-.kv-badge{background:var(--surface2);color:var(--muted);font-size:10px;font-weight:600;padding:2px 7px;border-radius:4px;letter-spacing:.05em;font-family:'DM Mono',monospace;border:1px solid var(--border)}
-.kv-val{font-family:'DM Mono',monospace;font-size:11px;color:var(--text);background:var(--surface2);border:1px solid var(--border);border-radius:7px;padding:9px 10px;word-break:break-all;max-height:90px;overflow-y:auto;margin-bottom:8px;line-height:1.5}
+.kv-badge{background:var(--surface2);color:var(--muted);font-size:10px;font-weight:600;padding:2px 7px;border-radius:4px;letter-spacing:.05em;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace;border:1px solid var(--border)}
+.kv-val{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace;font-size:11px;color:var(--text);background:var(--surface2);border:1px solid var(--border);border-radius:7px;padding:9px 10px;word-break:break-all;max-height:90px;overflow-y:auto;margin-bottom:8px;line-height:1.5}
 .kv-btns{display:flex;gap:6px}
-.kv-btn{background:var(--surface2);color:var(--muted);border:1px solid var(--border);padding:6px 12px;border-radius:7px;font-size:11px;font-weight:500;font-family:'DM Sans',sans-serif;cursor:pointer;transition:background .15s,transform .1s;display:flex;align-items:center;gap:5px}
+.kv-btn{background:var(--surface2);color:var(--muted);border:1px solid var(--border);padding:6px 12px;border-radius:7px;font-size:11px;font-weight:500;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;cursor:pointer;transition:background .15s,transform .1s;display:flex;align-items:center;gap:5px}
 .kv-btn:active{transform:scale(.97)}
 .kv-btn:hover{background:var(--border);color:var(--text)}
 
-.toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%) translateY(20px);background:var(--text);color:var(--bg);font-size:12px;font-weight:600;padding:8px 18px;border-radius:20px;opacity:0;transition:opacity .2s,transform .2s;pointer-events:none;z-index:100;white-space:nowrap;font-family:'DM Mono',monospace}
+.toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%) translateY(20px);background:var(--text);color:var(--bg);font-size:12px;font-weight:600;padding:8px 18px;border-radius:20px;opacity:0;transition:opacity .2s,transform .2s;pointer-events:none;z-index:100;white-space:nowrap;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace}
 .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 </style>
 </head>
@@ -164,7 +163,7 @@ body{font-family:'DM Sans',sans-serif;background:var(--bg);color:var(--text);min
 <div class="sub-hero">
   <div class="sub-lbl">Subscription URL</div>
   <div class="sub-url-box" onclick="cp('sub-url',null)">
-    <span class="sub-url-text" id="sub-url">{{SUB_URL}}</span>
+    <span class="sub-url-text" id="sub-url"><!--email_off-->{{SUB_URL}}<!--/email_off--></span>
   </div>
   <div class="sub-row">
     <button class="btn-primary" onclick="cp('sub-url',this)">
@@ -183,7 +182,7 @@ body{font-family:'DM Sans',sans-serif;background:var(--bg);color:var(--text);min
 <div class="sub-hero">
   <div class="sub-lbl">Mihomo (YAML)</div>
   <div class="sub-url-box" onclick="cp('sub-yaml-url',null)">
-    <span class="sub-url-text" id="sub-yaml-url">{{SUB_YAML_URL}}</span>
+    <span class="sub-url-text" id="sub-yaml-url"><!--email_off-->{{SUB_YAML_URL}}<!--/email_off--></span>
   </div>
   <div class="sub-row">
     <button class="btn-primary" onclick="cp('sub-yaml-url',this)">
@@ -274,7 +273,7 @@ body{font-family:'DM Sans',sans-serif;background:var(--bg);color:var(--text);min
 
 
 <!-- ══ QR + SCRIPTS ══ -->
-<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script src="/sub/qrcode.min.js"></script>
 <script>
 var _qr={};
 var _toast=document.getElementById('toast');
@@ -294,26 +293,61 @@ function switchTab(name,btn){
   if(btn) btn.classList.add('active');
 }
 
+function _doneCopy(btn){
+  showToast('Скопировано ✓');
+  if(btn){
+    btn.style.background='var(--green)';
+    btn.style.color='#fff';
+    setTimeout(function(){btn.style.background='';btn.style.color='';},1500);
+  }
+}
+
+function _manualCopy(text){
+  var wrap=document.createElement('div');
+  wrap.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:200;display:flex;align-items:center;justify-content:center;padding:16px';
+  var ta=document.createElement('textarea');
+  ta.value=text;ta.setAttribute('readonly','');
+  ta.style.cssText='width:100%;max-width:520px;height:160px;font:11px ui-monospace,monospace;padding:10px;border-radius:8px';
+  ta.onclick=function(){this.select();};
+  wrap.appendChild(ta);
+  wrap.onclick=function(e){if(e.target===wrap&&wrap.parentNode)wrap.parentNode.removeChild(wrap);};
+  document.body.appendChild(wrap);
+  ta.focus();ta.select();
+  showToast('Выделено — скопируйте вручную');
+}
+
+function _fallbackCopy(text){
+  var ta=document.createElement('textarea');
+  ta.value=text;ta.setAttribute('readonly','');
+  ta.style.cssText='position:fixed;top:0;left:0;width:1px;height:1px;padding:0;border:0;outline:none;box-shadow:none;background:transparent;color:transparent;caret-color:transparent;font-size:16px;opacity:0.01;z-index:9999';
+  document.body.appendChild(ta);
+  var sel=document.getSelection();
+  var saved=(sel&&sel.rangeCount)?sel.getRangeAt(0):null;
+  try{ta.focus({preventScroll:true});}catch(e){ta.focus();}
+  ta.select();
+  try{ta.setSelectionRange(0,ta.value.length);}catch(e){}
+  var ok=false;
+  try{ok=document.execCommand('copy');}catch(e){ok=false;}
+  if(ta.parentNode)ta.parentNode.removeChild(ta);
+  if(saved&&sel){try{sel.removeAllRanges();sel.addRange(saved);}catch(e){}}
+  return ok;
+}
+
 function cp(id,btn){
   var el=document.getElementById(id);
   if(!el) return;
-  var text=(el.innerText||el.textContent).trim();
-  navigator.clipboard.writeText(text).then(function(){
-    showToast('Скопировано ✓');
-    if(btn){
-      var orig=btn.innerHTML;
-      btn.style.background='var(--green)';
-      btn.style.color='#fff';
-      setTimeout(function(){btn.style.background='';btn.style.color='';},1500);
-    }
-  }).catch(function(){
-    var r=document.createRange();
-    r.selectNodeContents(el);
-    var s=window.getSelection();
-    s.removeAllRanges();
-    s.addRange(r);
-    showToast('Выделено — скопируйте вручную');
-  });
+  var text=(el.textContent||'').trim();
+  if(!text) return;
+  var done=function(){_doneCopy(btn);};
+  var fallback=function(){
+    if(_fallbackCopy(text)) done();
+    else _manualCopy(text);
+  };
+  if(window.isSecureContext&&navigator.clipboard&&navigator.clipboard.writeText){
+    navigator.clipboard.writeText(text).then(done).catch(fallback);
+  }else{
+    fallback();
+  }
 }
 
 function tqr(wrapId,srcId,innerCId){
@@ -321,12 +355,19 @@ function tqr(wrapId,srcId,innerCId){
   if(!w) return;
   var open=w.classList.toggle('open');
   if(open&&!_qr[wrapId]){
-    var text=(document.getElementById(srcId).innerText||document.getElementById(srcId).textContent).trim();
+    var src=document.getElementById(srcId);
+    var text=((src&&src.textContent)||'').trim();
     if(text&&text.length>4&&text!=='URI не сгенерирован'){
+      if(typeof QRCode==='undefined'){
+        showToast('QR недоступен: библиотека не загружена');
+        return;
+      }
       try{
         new QRCode(document.getElementById(innerCId),{text:text,width:200,height:200,correctLevel:QRCode.CorrectLevel.M});
         _qr[wrapId]=true;
-      }catch(e){}
+      }catch(e){
+        showToast('QR недоступен: '+(e&&e.message?e.message:'ошибка'));
+      }
     }
   }
 }

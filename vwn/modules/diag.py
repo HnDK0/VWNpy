@@ -77,8 +77,11 @@ def _config_summary() -> str:
     users_info = f"{len(users_list)} user(s)"
     if users_list:
         users_info += ": " + ", ".join(f"{_usr.get_cached_flag()} {u['label']}" for u in users_list)
+    from vwn.modules import cdn as _cdn
     pairs = [
         ("Domain", config.vwn_conf_get("DOMAIN") or "-"),
+        ("CDN provider", _cdn.provider()),
+        ("Gcore domain", config.vwn_conf_get("GCORE_DOMAIN") or "-"),
         ("Reality SNI (домен)", config.vwn_conf_get("REALITY_DEST") or "-"),
         ("Reality port", config.vwn_conf_get("REALITY_PORT") or "443"),
         ("VLESS Encryption", ("on (XHTTP/gRPC/WS), Reality none"
@@ -328,7 +331,23 @@ def run_full_diag() -> None:
     ip = cdn["ip"] or "-"
     watcher = "ON" if cdn["watcher"] else "OFF"
     found = cdn["found_count"]
-    console.print(f"  Mode: {mode}  IP: {ip}  Watcher: {watcher}  Cached: {found}")
+    provider = cdn.get("provider", "cloudflare")
+    console.print(f"  Provider: {provider}  Mode: {mode}  IP: {ip}"
+                  f"  Watcher: {watcher}  Cached: {found}")
+    if provider == "gcore":
+        gdom = config.vwn_conf_get("GCORE_DOMAIN") or "-"
+        console.print(f"  Gcore domain: {gdom}")
+        try:
+            from vwn.modules import gcore_cdn as _gc
+            gst = _gc.status()
+            rec = gst.get("record_type") or "cname"
+            if rec == "a":
+                dns_txt = f"A {gst.get('managed_ip') or '-'}"
+            else:
+                dns_txt = f"CNAME {gst.get('dns_target') or '-'}"
+            console.print(f"  Gcore DNS: {dns_txt}")
+        except Exception as exc:
+            console.print(f"  Gcore DNS: ошибка ({exc})", markup=False)
     console.print()
 
     console.print("--- Security ---")
