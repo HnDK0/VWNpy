@@ -528,6 +528,20 @@ def _stop_probe_process(proc) -> None:
             pass
 
 
+def _cleanup_stale_probe_files(max_age: int = 3600) -> None:
+    """Удалить оставшиеся от SIGKILL временные конфиги xray-probe."""
+    try:
+        now = time.time()
+        for p in Path(tempfile.gettempdir()).glob("vwn-xhttp-probe-*.json"):
+            try:
+                if now - p.stat().st_mtime >= max_age:
+                    p.unlink()
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
 def check_xhttp_ip(ip: str, timeout: int = 8) -> "bool | None":
     """Функциональная проверка Gcore edge IP для XHTTP packet-up.
 
@@ -605,6 +619,7 @@ def check_xhttp_ip(ip: str, timeout: int = 8) -> "bool | None":
     }
     tmp_path = None
     proc = None
+    _cleanup_stale_probe_files()
     try:
         fd, tmp_path = tempfile.mkstemp(prefix="vwn-xhttp-probe-",
                                         suffix=".json")
@@ -623,6 +638,12 @@ def check_xhttp_ip(ip: str, timeout: int = 8) -> "bool | None":
                 "xhttp probe: локальный xray-клиент не поднялся "
                 "(probe пропущен)")
             return None
+        # xray уже прочитал конфиг и слушает порт — файл больше не нужен.
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        tmp_path = None
         try:
             r = shell.run([
                 "curl", "-sS", "--max-time", str(timeout),

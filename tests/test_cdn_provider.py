@@ -1000,3 +1000,27 @@ def test_set_provider_rolls_back_partial_subscriptions(env, monkeypatch):
     assert attempts == ["gcore", "cloudflare"]
     assert config.vwn_conf_get("CDN_PROVIDER") == "cloudflare"
     assert (env / "connect_host").read_text().strip() == "1.1.1.1"
+
+
+def test_check_xhttp_ip_unlinks_config_before_curl_and_cleans_stale(
+        env, monkeypatch):
+    import time
+    stale = env / "vwn-xhttp-probe-old.json"
+    stale.write_text("{}", encoding="utf-8")
+    old = time.time() - 7200
+    os.utime(stale, (old, old))
+    monkeypatch.setattr(cdn.tempfile, "gettempdir", lambda: str(env))
+    _xhttp_probe_env(env, monkeypatch)
+    exists_at_curl = []
+    # _xhttp_probe_env уже подменил shell.run; оборачиваем для проверки
+    orig = cdn.shell.run
+
+    def spy(cmd, *a, **k):
+        exists_at_curl.append(os.path.exists(
+            _FakeProc.instances[0].cmd[3]))
+        return orig(cmd, *a, **k)
+
+    monkeypatch.setattr(cdn.shell, "run", spy)
+    assert cdn.check_xhttp_ip("45.82.100.4", timeout=5) is True
+    assert exists_at_curl == [False]
+    assert not stale.exists()

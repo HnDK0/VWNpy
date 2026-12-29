@@ -1974,3 +1974,47 @@ def test_teardown_manual_after_gcore_restores_snapshot(env):
     assert res["dns_restored"] is True
     assert [r["type"] for r in dns.rrsets] == ["A"]
     assert dns.rrsets[0]["resource_records"][0]["content"] == ["1.2.3.4"]
+
+
+def test_ensure_resource_propagates_non_404_fetch_error(env):
+    client = FakeClient()
+
+    def get_resource(rid):
+        if rid == 999:
+            raise gcore_cdn.GcoreError("api 500", status=500)
+        return FakeClient.get_resource(client, rid)
+
+    client.get_resource = get_resource
+    with pytest.raises(gcore_cdn.GcoreError, match="api 500"):
+        gcore_cdn.ensure_resource(
+            client, {"resource_id": 999}, "cdn.example.com", "1.2.3.4",
+            confirm=lambda payload: True)
+    assert not any(c[0] == "create_resource" for c in client.calls)
+
+
+def test_setup_recreates_missing_origin_group_with_confirm(env):
+    client = FakeClient()
+    client.resources[20] = {
+        "id": 20, "cname": "cdn.example.com",
+        "originProtocol": "HTTPS", "originGroup": {"id": 999},
+        "active": True, "proxy_ssl_enabled": False,
+        "sslEnabled": False, "options": {},
+    }
+    seen = []
+
+    def confirm(payload):
+        seen.append(payload.get("type"))
+        return True
+
+    dns = FakeDnsClient()
+    res = gcore_cdn.setup(
+        "cdn.example.com",
+        **_setup_kwargs(client, dns, confirm=confirm))
+    assert res["paused"] is False
+    st = gcore_cdn.load_state()
+    assert st["resource_id"] == 20
+    gid = st["origin_group_id"]
+    assert gid != 999
+    assert gcore_cdn._group_id_from_resource(
+        client.resources[20]) == gid
+    assert "resource_top" in seen

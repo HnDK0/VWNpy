@@ -669,6 +669,16 @@ def _ensure_group_sources(client: GcoreClient, group: dict, server_ip: str,
     return group
 
 
+def _fetch_origin_group(client: GcoreClient, group_id):
+    """GET origin group; 404 → None, прочие ошибки пробрасываются."""
+    try:
+        return client.get_origin_group(group_id)
+    except GcoreError as exc:
+        if exc.status == 404:
+            return None
+        raise
+
+
 def ensure_origin_group(client: GcoreClient, domain: str, server_ip: str,
                         existing_group: dict | None = None,
                         confirm=None, progress=None) -> dict:
@@ -676,11 +686,13 @@ def ensure_origin_group(client: GcoreClient, domain: str, server_ip: str,
     if existing_group and existing_group.get("id") is not None:
         group = existing_group
         if "sources" not in group:
-            fetched = client.get_origin_group(group["id"])
+            fetched = _fetch_origin_group(client, group["id"])
             if fetched and isinstance(fetched, dict):
                 fetched.setdefault("id", group["id"])
                 group = fetched
-        if "sources" in group:
+            else:
+                group = None
+        if group is not None and "sources" in group:
             return _ensure_group_sources(client, group, server_ip, confirm,
                                          progress)
     name = f"vwn-{domain}"
@@ -688,10 +700,15 @@ def ensure_origin_group(client: GcoreClient, domain: str, server_ip: str,
     if rows:
         group = rows[0]
         if "sources" not in group:
-            fetched = client.get_origin_group(group.get("id"))
-            if fetched:
+            fetched = _fetch_origin_group(client, group.get("id"))
+            if not fetched:
+                rows = []
+                group = None
+            else:
                 group = fetched
-        return _ensure_group_sources(client, group, server_ip, confirm, progress)
+        if group is not None:
+            return _ensure_group_sources(client, group, server_ip, confirm,
+                                         progress)
     _emit(progress, f"Создание origin group {name} ({expected})")
     created = client.create_origin_group(name, expected)
     if not isinstance(created, dict) or created.get("id") is None:
@@ -720,8 +737,11 @@ def ensure_resource(client: GcoreClient, state: dict, domain: str,
     if rid_state is not None:
         try:
             existing = client.get_resource(rid_state)
-        except GcoreError:
-            existing = None
+        except GcoreError as exc:
+            if exc.status == 404:
+                existing = None
+            else:
+                raise
         if existing and str(existing.get("cname", "")).lower() != domain.lower():
             existing = None
     if existing is None:
@@ -733,11 +753,9 @@ def ensure_resource(client: GcoreClient, state: dict, domain: str,
     if existing:
         og_id = _group_id_from_resource(existing)
         if og_id is not None:
-            try:
-                existing_group = client.get_origin_group(og_id)
-            except GcoreError:
-                existing_group = {"id": og_id}
-            existing_group.setdefault("id", og_id)
+            existing_group = _fetch_origin_group(client, og_id)
+            if existing_group is not None:
+                existing_group.setdefault("id", og_id)
 
     group = ensure_origin_group(client, domain, server_ip,
                                 existing_group=existing_group,
