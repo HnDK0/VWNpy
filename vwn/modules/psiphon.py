@@ -1,12 +1,16 @@
 import base64
+import hashlib
 import json
 import os
 import re
+import tempfile
 import time
+import zlib
 
 from vwn.core import config, shell
 from vwn.core.atomic import write_atomic
 from vwn.core.color import console
+from vwn.modules import _countries
 from vwn.modules._outbound import add_outbound, read_cfg, remove_outbound
 
 PORT = 40002
@@ -23,17 +27,17 @@ USER = "psiphon"
 SERVER_LIST_URL = ("https://s3.amazonaws.com/psiphon/web/"
                    "mjr4-p23r-puwl/server_list_compressed")
 # Ключ подписи server_list_compressed. Обязан быть ровно 732 симв. и совпадать
-# с signingPublicKeyDigest (sha256 строки ключа) в скачанном листе.
+# с signingPublicKeyDigest (base64(sha256(строка ключа))) в скачанном листе.
 # Если Psiphon падает в логе с "illegal base64 data at input byte N" — ключ
 # повреждён. Проверка: python -m pytest tests/test_psiphon.py::test_server_list_key_valid
 #
 # Как получить актуальный ключ, если Psiphon его сменит:
-#   1. Скачать лист: curl -sSfL <SERVER_LIST_URL> -o list.gz (gzip, скип 2 байт
-#      заголовка), распаковать -> JSON -> поле signingPublicKeyDigest = sha256
-#      строки ключа.
+#   1. Скачать лист: curl -sSfL <SERVER_LIST_URL> -o list.zlib (zlib),
+#      распаковать (zlib.decompress) -> JSON -> поле signingPublicKeyDigest =
+#      base64(sha256(строка ключа)).
 #   2. Извлечь кандидата из официальных клиентов Psiphon (Android/iOS/Windows):
 #      grep бинаря по base64-префиксу "MIICIDAN...".
-#   3. Принять кандидата, у которого sha256(строка) == signingPublicKeyDigest.
+#   3. Принять кандидата, у которого base64(sha256(строка)) == signingPublicKeyDigest.
 SERVER_LIST_KEY = ("MIICIDANBgkqhkiG9w0BAQEFAAOCAg0AMIICCAKCAgEA"
                    "t7Ls+/39r+T6zNW7GiVpJfzq/xvL9SBH5rIFnk0RXYEYavax"
                    "3WS6HOD35eTAqn8AniOwiH+DOkvgSKF2caqk/y1dfq47Pdym"
@@ -65,6 +69,185 @@ COUNTRIES = [
     ("CH", "Switzerland"), ("UA", "Ukraine"),
     ("GB", "United Kingdom"), ("US", "United States"),
 ]
+
+
+_SHA256_DIGEST_INFO = bytes.fromhex("3031300d060960864801650304020105000420")
+_MAX_SERVER_LIST_SIZE = 16 * 1024 * 1024
+
+
+def _der_read(data: bytes, pos: int) -> tuple[int, bytes, int]:
+    if pos + 2 > len(data):
+        raise ValueError("truncated DER")
+    tag = data[pos]
+    length = data[pos + 1]
+    pos += 2
+    if length & 0x80:
+        nbytes = length & 0x7F
+        if nbytes == 0 or nbytes > 4 or pos + nbytes > len(data):
+            raise ValueError("invalid DER length")
+        length = int.from_bytes(data[pos:pos + nbytes], "big")
+        pos += nbytes
+    end = pos + length
+    if end > len(data):
+        raise ValueError("truncated DER value")
+    return tag, data[pos:end], end
+
+
+def _rsa_params(pubkey_b64: str) -> tuple[int, int]:
+    der = base64.b64decode(pubkey_b64, validate=True)
+    tag, spki, end = _der_read(der, 0)
+    if tag != 0x30 or end != len(der):
+        raise ValueError("invalid SPKI")
+    tag, alg, pos = _der_read(spki, 0)
+    if tag != 0x30 or not alg.startswith(bytes.fromhex("06092a864886f70d010101")):
+        raise ValueError("not an RSA key")
+    tag, bits, pos = _der_read(spki, pos)
+    if tag != 0x03 or not bits or bits[0] != 0 or pos != len(spki):
+        raise ValueError("invalid public key bit string")
+    tag, rsa, end = _der_read(bits[1:], 0)
+    if tag != 0x30 or end != len(bits) - 1:
+        raise ValueError("invalid RSAPublicKey")
+    tag, n_bytes, pos = _der_read(rsa, 0)
+    if tag != 0x02:
+        raise ValueError("invalid modulus")
+    tag, e_bytes, pos = _der_read(rsa, pos)
+    if tag != 0x02 or pos != len(rsa):
+        raise ValueError("invalid exponent")
+    n = int.from_bytes(n_bytes, "big")
+    e = int.from_bytes(e_bytes, "big")
+    if n <= 0 or e <= 0:
+        raise ValueError("invalid RSA parameters")
+    return n, e
+
+
+def _verify_signature(pubkey_b64: str, payload: bytes, signature_b64: str) -> bool:
+    """Строгая проверка RSA PKCS#1 v1.5 SHA-256 (EMSA-PKCS1-v1_5)."""
+    try:
+        n, e = _rsa_params(pubkey_b64)
+        sig = base64.b64decode(signature_b64, validate=True)
+    except (ValueError, TypeError):
+        return False
+    k = (n.bit_length() + 7) // 8
+    if len(sig) != k:
+        return False
+    value = int.from_bytes(sig, "big")
+    if value >= n:
+        return False
+    em = pow(value, e, n).to_bytes(k, "big")
+    digest_info = _SHA256_DIGEST_INFO + hashlib.sha256(payload).digest()
+    pad_len = k - 3 - len(digest_info)
+    if pad_len < 8:
+        return False
+    expected = b"\x00\x01" + b"\xff" * pad_len + b"\x00" + digest_info
+    return em == expected
+
+
+def _verify_server_list(raw: bytes, pubkey_b64: str = SERVER_LIST_KEY) -> set[str]:
+    decompressor = zlib.decompressobj()
+    try:
+        data_bytes = decompressor.decompress(raw, _MAX_SERVER_LIST_SIZE)
+    except zlib.error as exc:
+        raise ValueError(f"server list не распаковался: {exc}") from exc
+    if decompressor.unconsumed_tail or not decompressor.eof:
+        raise ValueError("server list превышает лимит распаковки")
+    try:
+        package = json.loads(data_bytes)
+    except ValueError as exc:
+        raise ValueError(f"server list: некорректный JSON: {exc}") from exc
+    if not isinstance(package, dict):
+        raise ValueError("server list: неожиданный формат")
+    data = package.get("data")
+    signature = package.get("signature")
+    digest = package.get("signingPublicKeyDigest")
+    if not all(isinstance(v, str) for v in (data, signature, digest)):
+        raise ValueError("server list: нет data/signature/signingPublicKeyDigest")
+    try:
+        digest_raw = base64.b64decode(digest, validate=True)
+    except (ValueError, TypeError) as exc:
+        raise ValueError("server list: signingPublicKeyDigest не base64") from exc
+    if digest_raw != hashlib.sha256(pubkey_b64.encode()).digest():
+        raise ValueError("SERVER_LIST_KEY устарел: signingPublicKeyDigest не совпадает")
+    if not _verify_signature(pubkey_b64, data.encode("utf-8"), signature):
+        raise ValueError("подпись server list не прошла проверку")
+    regions: set[str] = set()
+    for line in data.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            decoded = bytes.fromhex(line)
+        except ValueError:
+            continue
+        parts = decoded.split(b" ", 4)
+        if len(parts) < 5:
+            continue
+        try:
+            entry = json.loads(parts[4])
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        region = entry.get("region")
+        if not isinstance(region, str):
+            continue
+        region = region.strip().upper()
+        if re.fullmatch(r"[A-Z]{2}", region):
+            regions.add(region)
+    if not regions:
+        raise ValueError("server list не содержит стран")
+    return regions
+
+
+def _fetch_countries() -> set[str]:
+    fd, tmp = tempfile.mkstemp(prefix="psiphon-list-")
+    os.close(fd)
+    try:
+        shell.run(["curl", "-fsSL", "--connect-timeout", "10",
+                   "--max-time", "20", "--max-filesize",
+                   str(_MAX_SERVER_LIST_SIZE), "-o", tmp,
+                   SERVER_LIST_URL], check=True)
+        with open(tmp, "rb") as fh:
+            raw = fh.read(_MAX_SERVER_LIST_SIZE + 1)
+        if len(raw) > _MAX_SERVER_LIST_SIZE:
+            raise ValueError("server list превышает лимит размера")
+        if not raw:
+            raise ValueError("пустой server list")
+        return _verify_server_list(raw)
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def _countries_cache_path() -> str:
+    return _countries.cache_path("psiphon_countries.json")
+
+
+def list_countries() -> list[tuple[str, str]]:
+    path = _countries_cache_path()
+    cached, fresh = _countries.read_country_cache(path)
+    if fresh and cached:
+        return _countries.countries_from_codes(cached)
+    reason = ""
+    try:
+        fetched = _fetch_countries()
+    except Exception as exc:
+        reason = str(exc)
+    else:
+        try:
+            _countries.write_country_cache(path, fetched)
+        except OSError as exc:
+            console.print(f"Список стран Psiphon получен, но кэш не записан: "
+                          f"{exc}", style="yellow", markup=False)
+        return _countries.countries_from_codes(fetched)
+    if cached:
+        console.print(f"Не удалось обновить список стран Psiphon ({reason}): "
+                      "использую кэш", style="yellow", markup=False)
+        return _countries.countries_from_codes(cached)
+    console.print(f"Не удалось получить список стран Psiphon ({reason}): "
+                  "использую встроенный список", style="yellow", markup=False)
+    return COUNTRIES
 
 
 def _bin_url() -> str:
@@ -225,7 +408,8 @@ def change_country(country: str) -> None:
 def remove() -> None:
     shell.run(["systemctl", "stop", "psiphon"], check=False)
     shell.run(["systemctl", "disable", "psiphon"], check=False)
-    for f in [SERVICE, BIN, CONFIG, MODE_FILE, COUNTRY_FILE]:
+    for f in [SERVICE, BIN, CONFIG, MODE_FILE, COUNTRY_FILE,
+              _countries_cache_path()]:
         if os.path.isfile(f):
             os.remove(f)
     for d in [DATA_DIR, LOG_DIR]:

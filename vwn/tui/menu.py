@@ -263,11 +263,13 @@ def _manage_warp() -> None:
 
 def _manage_psiphon() -> None:
     def change_country() -> None:
-        from vwn.modules.psiphon import COUNTRIES as PS_COUNTRIES, PORT as PS_PORT
+        from vwn.modules.psiphon import PORT as PS_PORT, list_countries
         from vwn.modules.psiphon import change_country as _cc
-        c = pick_country(PS_COUNTRIES)
+        with console.status("Получение списка стран…", spinner="dots"):
+            countries = list_countries()
+        c = pick_country(countries)
         run_task(f"Применение страны {c or 'авто'}", lambda: _cc(c))
-        ensure_working_country("Psiphon", PS_COUNTRIES, PS_PORT, _cc, c, timeout=30)
+        ensure_working_country("Psiphon", countries, PS_PORT, _cc, c, timeout=30)
 
     def check_ip() -> None:
         import re
@@ -311,11 +313,13 @@ def _manage_psiphon() -> None:
 
 def _manage_tor() -> None:
     def change_country() -> None:
-        from vwn.modules.tor import COUNTRIES as TOR_COUNTRIES, PORT as TOR_PORT
+        from vwn.modules.tor import PORT as TOR_PORT, list_countries
         from vwn.modules.tor import change_country as _cc
-        c = pick_country(TOR_COUNTRIES)
+        with console.status("Получение списка стран…", spinner="dots"):
+            countries = list_countries()
+        c = pick_country(countries)
         run_task(f"Применение страны {c or 'авто'}", lambda: _cc(c))
-        ensure_working_country("Tor", TOR_COUNTRIES, TOR_PORT, _cc, c, timeout=30)
+        ensure_working_country("Tor", countries, TOR_PORT, _cc, c, timeout=30)
 
     def check_ip() -> None:
         from vwn.modules.tor import check_ip as _ci

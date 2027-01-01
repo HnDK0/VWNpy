@@ -193,9 +193,11 @@ def manage_tunnel(name: str, svc: str, tag: str, has_install: bool = False,
             from vwn.modules.warp import install as warp_install
             run_task("Установка WARP", lambda: warp_install(selected))
         elif tag == "psiphon":
-            from vwn.modules.psiphon import COUNTRIES as PS_COUNTRIES, PORT as PS_PORT
+            from vwn.modules.psiphon import PORT as PS_PORT, list_countries
             from vwn.modules.psiphon import change_country as ps_cc, install as ps_install
-            country = pick_country(PS_COUNTRIES)
+            with console.status("Получение списка стран…", spinner="dots"):
+                countries = list_countries()
+            country = pick_country(countries)
             console.print("  Режим туннеля:")
             console.print("    1. Plain  — прямое подключение к Psiphon")
             console.print("    2. Warp   — Psiphon поверх WARP")
@@ -205,13 +207,15 @@ def manage_tunnel(name: str, svc: str, tag: str, has_install: bool = False,
                 wait_key()
                 return
             run_task("Установка Psiphon", lambda: ps_install(country, tmode))
-            ensure_working_country("Psiphon", PS_COUNTRIES, PS_PORT, ps_cc, country, timeout=60)
+            ensure_working_country("Psiphon", countries, PS_PORT, ps_cc, country, timeout=60)
         elif tag == "tor":
-            from vwn.modules.tor import COUNTRIES as TOR_COUNTRIES, PORT as TOR_PORT
+            from vwn.modules.tor import PORT as TOR_PORT, list_countries
             from vwn.modules.tor import change_country as tor_cc, install as tor_install
-            country = pick_country(TOR_COUNTRIES)
+            with console.status("Получение списка стран…", spinner="dots"):
+                countries = list_countries()
+            country = pick_country(countries)
             run_task("Установка Tor", lambda: tor_install(country))
-            ensure_working_country("Tor", TOR_COUNTRIES, TOR_PORT, tor_cc, country, timeout=60)
+            ensure_working_country("Tor", countries, TOR_PORT, tor_cc, country, timeout=60)
         wait_key()
 
     def remove_action() -> None:

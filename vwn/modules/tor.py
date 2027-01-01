@@ -1,5 +1,8 @@
+import ipaddress
+import json
 import os
 import re
+import socket
 import tempfile
 import time
 
@@ -7,6 +10,7 @@ from vwn.core import config, shell, system
 from vwn.core.atomic import write_atomic
 from vwn.core.color import console
 from vwn.core.validate import validate_domain
+from vwn.modules import _countries
 from vwn.modules._outbound import add_outbound, remove_outbound
 
 PORT = 40003
@@ -14,6 +18,16 @@ CONTROL_PORT = 40004
 TAG = "tor"
 CONFIG = "/etc/tor/torrc"
 COOKIE_FILE = "/var/lib/tor/control_auth_cookie"
+GEOIP_FILE = "/usr/share/tor/geoip"
+ONIONOO_URL = ("https://onionoo.torproject.org/details?"
+               "type=relay&flag=Exit&running=true&fields=country,flags")
+ONIONOO_MAX_SIZE = 8 * 1024 * 1024
+COOKIE_FILES = (COOKIE_FILE, "/run/tor/control.authcookie",
+                "/var/run/tor/control.authcookie")
+COOKIE_SIZE = 32
+_MAX_CONTROL_LINE = 1024 * 1024
+_MAX_CONTROL_REPLY_SIZE = 16 * 1024 * 1024
+_MAX_CONTROL_LINES = 200_000
 DOMAINS_FILE = "/usr/local/etc/xray/tor_domains.txt"
 REPO_FILE = "/etc/apt/sources.list.d/tor.list"
 KEYRING = "/usr/share/keyrings/tor-archive-keyring.gpg"
@@ -95,7 +109,6 @@ def _add_official_repo():
 
 def _install_direct():
     _pm_install("tor", check=True, timeout=180)
-    _pm_install("tor-geoipdb", check=False)
 
 
 def install(country: str = "") -> bool:
@@ -107,6 +120,7 @@ def install(country: str = "") -> bool:
                         check=False, timeout=180)
         if r.returncode != 0:
             _install_direct()
+    if not os.path.isfile(GEOIP_FILE):
         _pm_install("tor-geoipdb", check=False)
     _write_config(country)
     _runcmd(["systemctl", "enable", "tor"])
@@ -142,6 +156,9 @@ def remove() -> None:
         os.remove(CONFIG)
     if os.path.isfile(DOMAINS_FILE):
         os.remove(DOMAINS_FILE)
+    cache = _countries_cache_path()
+    if os.path.isfile(cache):
+        os.remove(cache)
     _, pm = system._pm()
     _runcmd(pm["remove"] + ["tor"], timeout=60, check=False)
     from vwn.core import config as _cfg
@@ -176,29 +193,366 @@ def change_country(country: str) -> None:
     _runcmd(["systemctl", "restart", "tor"])
 
 
-def renew_circuit() -> None:
-    import socket
-    if os.path.isfile(COOKIE_FILE):
-        with open(COOKIE_FILE, "rb") as f:
-            auth = f.read().hex()
-        auth_cmd = f"AUTHENTICATE {auth}\r\n"
-    else:
-        # Tor с CookieAuthentication 0 (или без cookie-файла) принимает пустой AUTHENTICATE.
-        auth_cmd = "AUTHENTICATE\r\n"
-    with socket.create_connection(("127.0.0.1", CONTROL_PORT), timeout=5) as s:
-        with s.makefile("rb") as f:
-            s.sendall(auth_cmd.encode())
-            reply = f.readline().decode("utf-8", "replace").strip()
-            if not reply.startswith("250"):
-                raise RuntimeError(f"tor control authentication failed: {reply}")
-            s.sendall(b"SIGNAL NEWNYM\r\n")
-            reply = f.readline().decode("utf-8", "replace").strip()
-            if not reply.startswith("250"):
-                raise RuntimeError(f"tor NEWNYM failed: {reply}")
+class _ControlError(RuntimeError):
+    def __init__(self, code: int, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def _read_reply(f) -> tuple[int, list[tuple[str, "str | None"]], str]:
+    """Прочитать один ответ control-порта (включая data-блок до точки)."""
+    code = None
+    items: list[tuple[str, "str | None"]] = []
+    total = 0
+    lines = 0
+
+    def _readline() -> bytes:
+        nonlocal total, lines
+        raw = f.readline(_MAX_CONTROL_LINE + 1)
+        if len(raw) > _MAX_CONTROL_LINE:
+            raise RuntimeError("tor control: слишком длинная строка ответа")
+        total += len(raw)
+        if total > _MAX_CONTROL_REPLY_SIZE:
+            raise RuntimeError("tor control: слишком большой ответ")
+        lines += 1
+        if lines > _MAX_CONTROL_LINES:
+            raise RuntimeError("tor control: слишком много строк ответа")
+        return raw
+
+    while True:
+        raw = _readline()
+        if not raw:
+            raise RuntimeError("tor control: соединение закрыто")
+        line = raw.decode("utf-8", "replace").rstrip("\r\n")
+        if len(line) < 3 or not line[:3].isdigit():
+            raise RuntimeError(f"tor control: неожиданный ответ: {line!r}")
+        line_code = int(line[:3])
+        sep = line[3:4]
+        text = line[4:] if len(line) > 4 else ""
+        if code is None:
+            code = line_code
+        elif line_code != code:
+            raise RuntimeError(
+                f"tor control: несогласованный код ответа: {line!r}")
+        if sep == "-":
+            items.append((text, None))
+            continue
+        if sep == "+":
+            data = []
+            while True:
+                dline = _readline()
+                if not dline:
+                    raise RuntimeError(
+                        "tor control: соединение закрыто в data-ответе")
+                dtext = dline.decode("utf-8", "replace").rstrip("\r\n")
+                if dtext == ".":
+                    break
+                data.append(dtext)
+            items.append((text, "\n".join(data)))
+            continue
+        return code, items, text
+
+
+def _cookie_path_allowed(path: str) -> bool:
+    if not isinstance(path, str) or not path:
+        return False
+    try:
+        normalized = os.path.normpath(path)
+        if normalized not in {os.path.normpath(p) for p in COOKIE_FILES}:
+            return False
+        return not os.path.islink(normalized)
+    except (OSError, ValueError):
+        return False
+
+
+def _parse_protocol_info(text: str) -> tuple[set[str], str]:
+    methods: set[str] = set()
+    cookie_file = COOKIE_FILE
+    m = re.search(r"METHODS=(\S+)", text)
+    if m:
+        methods = {x for x in m.group(1).split(",") if x}
+    m = re.search(r'COOKIEFILE="([^"]*)"', text)
+    if m and m.group(1) and _cookie_path_allowed(m.group(1)):
+        cookie_file = os.path.realpath(m.group(1))
+    return methods, cookie_file
+
+
+class _ControlSession:
+    """Подключение к ControlPort с аутентификацией через PROTOCOLINFO."""
+
+    def __init__(self):
+        self._sock = None
+        self._file = None
+
+    def __enter__(self):
         try:
-            s.sendall(b"QUIT\r\n")
-        except OSError:
-            pass
+            self._open_and_auth()
+        except BaseException:
+            self.close(quit_cmd=False)
+            raise
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+        return False
+
+    def close(self, quit_cmd: bool = True):
+        if quit_cmd and self._sock is not None:
+            try:
+                self._sock.sendall(b"QUIT\r\n")
+            except OSError:
+                pass
+        for obj in (self._file, self._sock):
+            if obj is not None:
+                close = getattr(obj, "close", None)
+                if close is not None:
+                    try:
+                        close()
+                    except OSError:
+                        pass
+        self._file = None
+        self._sock = None
+
+    def _connect(self):
+        self.close(quit_cmd=False)
+        self._sock = socket.create_connection(
+            ("127.0.0.1", CONTROL_PORT), timeout=5)
+        self._file = self._sock.makefile("rb")
+
+    def _send(self, command: str):
+        self._sock.sendall((command + "\r\n").encode("utf-8"))
+        return _read_reply(self._file)
+
+    def _protocol_info(self) -> tuple[set[str], str]:
+        code, items, final = self._send("PROTOCOLINFO 1")
+        if code != 250:
+            raise _ControlError(code, final)
+        text = "\n".join([t for t, _ in items] + [final])
+        return _parse_protocol_info(text)
+
+    def _open_and_auth(self):
+        self._connect()
+        try:
+            methods, cookie_file = self._protocol_info()
+        except (OSError, RuntimeError) as exc:
+            raise RuntimeError(
+                f"tor control authentication failed: {exc}") from exc
+        if "COOKIE" in methods:
+            cookie = None
+            try:
+                with open(cookie_file, "rb") as fh:
+                    cookie = fh.read(COOKIE_SIZE + 1)
+            except OSError:
+                cookie = None
+            if cookie is not None and len(cookie) != COOKIE_SIZE:
+                cookie = None
+            if cookie:
+                try:
+                    code, _, final = self._send(
+                        f"AUTHENTICATE {cookie.hex()}")
+                except (OSError, RuntimeError) as exc:
+                    raise RuntimeError(
+                        f"tor control authentication failed: {exc}") from exc
+                if code == 250:
+                    return
+                if code != 515:
+                    raise RuntimeError(
+                        f"tor control authentication failed: {final}")
+                try:
+                    self._connect()
+                    self._protocol_info()
+                except (OSError, RuntimeError) as exc:
+                    raise RuntimeError(
+                        f"tor control authentication failed: {exc}") from exc
+        try:
+            code, _, final = self._send("AUTHENTICATE")
+        except (OSError, RuntimeError) as exc:
+            raise RuntimeError(
+                f"tor control authentication failed: {exc}") from exc
+        if code != 250:
+            raise RuntimeError(
+                f"tor control authentication failed: "
+                f"{final or f'code {code}'}")
+
+    def command(self, command: str):
+        code, items, final = self._send(command)
+        if code != 250:
+            raise _ControlError(code, final)
+        return items, final
+
+    def getinfo(self, *keys: str) -> dict[str, str]:
+        items, final = self.command("GETINFO " + " ".join(keys))
+        result: dict[str, str] = {}
+        entries = list(items)
+        if not entries and "=" in final and final != "OK":
+            entries = [(final, None)]
+        for text, data in entries:
+            if "=" not in text:
+                continue
+            key, value = text.split("=", 1)
+            result[key] = data if data is not None else value
+        return result
+
+
+def renew_circuit() -> None:
+    with _ControlSession() as session:
+        try:
+            session.command("SIGNAL NEWNYM")
+        except _ControlError as exc:
+            raise RuntimeError(f"tor NEWNYM failed: {exc}") from exc
+
+
+def _exit_ips_from_ns(ns: str) -> list[str]:
+    lines = ns.splitlines()
+    ips: list[str] = []
+    seen: set[str] = set()
+    i = 0
+    while i < len(lines):
+        if not lines[i].startswith("r "):
+            i += 1
+            continue
+        parts = lines[i].split()
+        ip = parts[6] if len(parts) > 6 else ""
+        or_port = parts[7] if len(parts) > 7 else "0"
+        j = i + 1
+        flags: set[str] = set()
+        while j < len(lines) and not lines[j].startswith("r "):
+            if lines[j].startswith("s "):
+                flags.update(lines[j].split()[1:])
+            j += 1
+        i = j
+        if not ip or or_port == "0":
+            continue
+        try:
+            ipaddress.IPv4Address(ip)
+        except ValueError:
+            continue
+        if not {"Exit", "Running", "Valid"} <= flags or "BadExit" in flags:
+            continue
+        if ip not in seen:
+            seen.add(ip)
+            ips.append(ip)
+    return ips
+
+
+def _countries_from_control() -> set[str]:
+    if not shell.port_listening(CONTROL_PORT):
+        raise RuntimeError("control-порт Tor не слушает")
+    with _ControlSession() as session:
+        info = session.getinfo("ip-to-country/ipv4-available")
+        if info.get("ip-to-country/ipv4-available", "").strip() != "1":
+            raise RuntimeError("tor control: ip-to-country недоступен")
+        ns = session.getinfo("ns/all").get("ns/all", "")
+        ips = _exit_ips_from_ns(ns)
+        if not ips:
+            raise RuntimeError("tor control: нет exit-нод")
+        codes: set[str] = set()
+        for offset in range(0, len(ips), 200):
+            batch = ips[offset:offset + 200]
+            keys = [f"ip-to-country/{ip}" for ip in batch]
+            try:
+                values = session.getinfo(*keys)
+            except _ControlError as exc:
+                if exc.code not in (551, 552):
+                    raise
+                values = {}
+                for key in keys:
+                    try:
+                        values.update(session.getinfo(key))
+                    except _ControlError:
+                        continue
+            for key, value in values.items():
+                if not key.startswith("ip-to-country/"):
+                    continue
+                code = value.strip().upper()
+                if re.fullmatch(r"[A-Z]{2}", code) and code not in (
+                        "XZ", "A1", "A2", "??"):
+                    codes.add(code)
+        if not codes:
+            raise RuntimeError("tor control: коды стран не получены")
+        return codes
+
+
+def _fetch_onionoo_countries() -> set[str]:
+    r = shell.run(["curl", "-fsSL", "--connect-timeout", "10",
+                   "--max-time", "15", "--max-filesize",
+                   str(ONIONOO_MAX_SIZE), ONIONOO_URL], capture=True)
+    if r.returncode != 0:
+        err = (r.stderr or "").strip()[:200]
+        raise RuntimeError(
+            f"onionoo: curl exit {r.returncode}"
+            + (f": {err}" if err else ""))
+    if len(r.stdout or "") > ONIONOO_MAX_SIZE:
+        raise RuntimeError("onionoo: слишком большой ответ")
+    try:
+        payload = json.loads(r.stdout)
+    except ValueError as exc:
+        raise RuntimeError(f"onionoo: некорректный JSON: {exc}") from exc
+    relays = payload.get("relays") if isinstance(payload, dict) else None
+    if not isinstance(relays, list):
+        raise RuntimeError("onionoo: неожиданный формат ответа")
+    codes: set[str] = set()
+    for relay in relays:
+        if not isinstance(relay, dict):
+            continue
+        flags = relay.get("flags") or []
+        if "BadExit" in flags:
+            continue
+        code = relay.get("country")
+        if not isinstance(code, str):
+            continue
+        code = code.strip().upper()
+        if not re.fullmatch(r"[A-Z]{2}", code):
+            continue
+        if code in ("XZ", "A1", "A2", "??"):
+            continue
+        codes.add(code)
+    if not codes:
+        raise RuntimeError("onionoo: страны не получены")
+    return codes
+
+
+def _countries_cache_path() -> str:
+    return _countries.cache_path("tor_countries.json")
+
+
+def list_countries() -> list[tuple[str, str]]:
+    path = _countries_cache_path()
+    reasons: list[str] = []
+    if shell.port_listening(CONTROL_PORT):
+        try:
+            codes = _countries_from_control()
+        except Exception as exc:
+            reasons.append(str(exc))
+        else:
+            try:
+                _countries.write_country_cache(path, codes)
+            except OSError as exc:
+                console.print(f"Список стран Tor получен, но кэш не записан: "
+                              f"{exc}", style="yellow", markup=False)
+            return _countries.countries_from_codes(codes)
+    cached, fresh = _countries.read_country_cache(path)
+    if fresh and cached:
+        return _countries.countries_from_codes(cached)
+    try:
+        codes = _fetch_onionoo_countries()
+    except Exception as exc:
+        reasons.append(str(exc))
+    else:
+        try:
+            _countries.write_country_cache(path, codes)
+        except OSError as exc:
+            console.print(f"Список стран Tor получен, но кэш не записан: "
+                          f"{exc}", style="yellow", markup=False)
+        return _countries.countries_from_codes(codes)
+    reason = "; ".join(reasons)
+    if cached:
+        console.print(f"Не удалось получить список стран Tor ({reason}): "
+                      "использую кэш", style="yellow", markup=False)
+        return _countries.countries_from_codes(cached)
+    console.print(f"Не удалось получить список стран Tor ({reason}): "
+                  "использую встроенный список", style="yellow", markup=False)
+    return COUNTRIES
 
 
 def check_ip() -> dict:

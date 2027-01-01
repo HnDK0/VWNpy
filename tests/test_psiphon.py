@@ -261,8 +261,10 @@ def test_remove(monkeypatch, tmp_path):
     monkeypatch.setattr(psiphon, "DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(psiphon, "LOG_DIR", str(tmp_path / "log"))
     monkeypatch.setattr(psiphon.config, "XRAY_DIR", str(tmp_path))
+    cache = psiphon._countries_cache_path()
     # create dummy files to remove
-    for p in [psiphon.SERVICE, psiphon.BIN, psiphon.CONFIG, psiphon.MODE_FILE, psiphon.COUNTRY_FILE]:
+    for p in [psiphon.SERVICE, psiphon.BIN, psiphon.CONFIG, psiphon.MODE_FILE,
+              psiphon.COUNTRY_FILE, cache]:
         with open(p, "w") as f:
             f.write("x")
     os.makedirs(psiphon.DATA_DIR, exist_ok=True)
@@ -279,6 +281,7 @@ def test_remove(monkeypatch, tmp_path):
     assert not os.path.isfile(psiphon.SERVICE)
     assert not os.path.isfile(psiphon.BIN)
     assert not os.path.isfile(psiphon.COUNTRY_FILE)
+    assert not os.path.isfile(cache)
     flat = [" ".join(c) for c in calls]
     assert any("stop" in c for c in flat)
     assert any("daemon-reload" in c for c in flat)
@@ -508,3 +511,255 @@ def test_psiphon_configs_and_service_permissions(monkeypatch, tmp_path):
     for path in (psiphon.CONFIG, psiphon.SERVICE, psiphon.MODE_FILE,
                  psiphon.COUNTRY_FILE):
         assert stat.S_IMODE(os.stat(path).st_mode) == 0o644, path
+
+
+# ── Динамический список стран ─────────────────────────────────
+
+import subprocess
+import zlib
+
+from vwn.modules import _countries
+
+TEST_PUBKEY = (
+    "MIGdMA0GCSqGSIb3DQEBAQUAA4GLADCBhwKBgQCv2s8SKwzl0tN5jerP6njVrQlP"
+    "tv1IkEznA5JBDtTLUQTALSAs4ajRQMnpatHdAfsi2f2RGvKWswuwd7HpuPp3lh9IC"
+    "613cvBX3e7tPjLSRi3kVXs+rB7jp8gGe4kLiR48EoGt4g74jzDXrhp44DXU7ODXa"
+    "yZp1vqMtplWxiIRowIBAw==")
+TEST_SIG = (
+    "dz9tTBjhirgAwAu45KiSIt5yfCfa400Vm9JOVPghqPSw9QHchHkug18upRZDOb8d"
+    "qzJyXL79TM4M0Tvq9ToVcRcAkJonZs+HeOXdvOsP502kB1sXQdgI7BDmiESwByP7"
+    "m9ycphmxT/luRN7blc0FfsfSyx8Sli6id1LD4a4lzZY=")
+TEST_FORGED_SIG = (
+    "R9XJRryk9SVi0HqP2cXWTLsar8SDHval+idaYPmTisrzvdXLwLd4GyyU8FSWyDnY"
+    "DvHKvK6+VNjzxfDx4YQRezVx6LHp3HL06veWIZOtB20PlaV2CsAIgOF4f25s3GNO"
+    "EeSLpG2SIPfzbQgBjwasrXcDTultYRkXElok5GHe3sQ=")
+TEST_DATA = (
+    "30203020302030207b22726567696f6e223a20226465222c20226970223a20"
+    "22312e322e332e34227d\n"
+    "30203020302030207b22726567696f6e223a20225553222c20226970223a20"
+    "22352e362e372e38227d\n"
+    "30203020302030207b22726567696f6e223a20223f3f222c20226970223a20"
+    "22392e392e392e39227d")
+TEST_SERVER_SIG = (
+    "M8f1M+lmOy2pn3mtBUJkdWos3snJ6lCcm4TWgqRhI3mpPk50rYmEv3Ib5CxdTQU8"
+    "A0KrlxcyQd7r2VHaoqU0S/YBMzr3Je0o5rOZiNE0Ssjo36e/GLgxrsKqL3SMgKwO"
+    "8QBM8xYXL8cwo4nazezEP19d2FEu6dq9wFNrClZt534=")
+
+
+def _digest_for(pubkey):
+    return base64.b64encode(hashlib.sha256(pubkey.encode()).digest()).decode()
+
+
+def _package(data=TEST_DATA, signature=TEST_SERVER_SIG,
+             digest=None, pubkey=TEST_PUBKEY):
+    return zlib.compress(json.dumps({
+        "data": data,
+        "signature": signature,
+        "signingPublicKeyDigest": digest or _digest_for(pubkey),
+    }).encode("utf-8"))
+
+
+def test_verify_signature_accepts_valid():
+    assert psiphon._verify_signature(
+        TEST_PUBKEY, b"test payload", TEST_SIG) is True
+
+
+def test_verify_signature_rejects_tampered_payload_or_signature():
+    assert psiphon._verify_signature(
+        TEST_PUBKEY, b"other payload", TEST_SIG) is False
+    assert psiphon._verify_signature(
+        TEST_PUBKEY, b"test payload", TEST_SIG[:-4] + "AAAA") is False
+    assert psiphon._verify_signature(
+        TEST_PUBKEY, b"test payload", "not base64!!!") is False
+    assert psiphon._verify_signature(
+        "not a key", b"test payload", TEST_SIG) is False
+
+
+def test_verify_signature_rejects_garbage_prefix_e3():
+    # EM содержит корректный хвост 00 01 FF..00 DI H, но перед ним мусор:
+    # строгая проверка обязана отвергнуть (иначе e=3 позволяет подделку).
+    assert psiphon._verify_signature(
+        TEST_PUBKEY, b"test payload", TEST_FORGED_SIG) is False
+
+
+def test_verify_server_list_ok():
+    regions = psiphon._verify_server_list(_package(), TEST_PUBKEY)
+    assert regions == {"DE", "US"}
+
+
+def test_verify_server_list_stale_digest():
+    digest = _digest_for(psiphon.SERVER_LIST_KEY)
+    with pytest.raises(ValueError, match="SERVER_LIST_KEY устарел"):
+        psiphon._verify_server_list(_package(digest=digest), TEST_PUBKEY)
+
+
+def test_verify_server_list_bad_signature_and_tampered_data():
+    with pytest.raises(ValueError, match="подпись"):
+        psiphon._verify_server_list(_package(signature=TEST_FORGED_SIG),
+                                    TEST_PUBKEY)
+    with pytest.raises(ValueError, match="подпись"):
+        psiphon._verify_server_list(_package(data=TEST_DATA + "\n30"),
+                                    TEST_PUBKEY)
+
+
+def test_verify_server_list_rejects_decompression_bomb(monkeypatch):
+    monkeypatch.setattr(psiphon, "_MAX_SERVER_LIST_SIZE", 64)
+    raw = zlib.compress(b"x" * 1000)
+    with pytest.raises(ValueError, match="лимит"):
+        psiphon._verify_server_list(raw, TEST_PUBKEY)
+
+
+EMPTY_DATA = '30203020302030207b22726567696f6e223a20223f3f227d'
+EMPTY_SIG = (
+    "miAd6IieJUQ2wgyyicx8DmCTqRFsoXvJZImmbBLi2JWez5XaYgpgAlka2iYcEdYN"
+    "b93zjXwFveIeoG7hzJT5pAZHVJ6+jDczwT8NDqlpF5G+0dilKHAr2jprLG1MSVvr"
+    "S8jKYCcaBA+AkGh3oMMfHzNVF9CvL5fnKN5+mVAMI7g=")
+
+
+def test_verify_server_list_empty_regions():
+    with pytest.raises(ValueError, match="не содержит стран"):
+        psiphon._verify_server_list(
+            _package(data=EMPTY_DATA, signature=EMPTY_SIG), TEST_PUBKEY)
+
+
+def test_fetch_countries_downloads_verifies_and_removes_tmp(monkeypatch):
+    calls = []
+    verified = []
+
+    def fake_run(cmd, *a, **kw):
+        calls.append(cmd)
+        tmp = cmd[cmd.index("-o") + 1]
+        with open(tmp, "wb") as fh:
+            fh.write(b"raw-list")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    def fake_verify(raw):
+        verified.append(raw)
+        return {"DE", "US"}
+
+    monkeypatch.setattr(psiphon.shell, "run", fake_run)
+    monkeypatch.setattr(psiphon, "_verify_server_list", fake_verify)
+    assert psiphon._fetch_countries() == {"DE", "US"}
+    assert verified == [b"raw-list"]
+    assert any("curl" in c for c in calls)
+    assert calls[0][calls[0].index("--max-filesize") + 1] == str(
+        psiphon._MAX_SERVER_LIST_SIZE)
+    tmp = calls[0][calls[0].index("-o") + 1]
+    assert not os.path.exists(tmp)
+
+
+def test_fetch_countries_removes_tmp_on_error(monkeypatch):
+    paths = []
+
+    def fake_run(cmd, *a, **kw):
+        tmp = cmd[cmd.index("-o") + 1]
+        paths.append(tmp)
+        raise subprocess.CalledProcessError(22, cmd)
+
+    monkeypatch.setattr(psiphon.shell, "run", fake_run)
+    with pytest.raises(subprocess.CalledProcessError):
+        psiphon._fetch_countries()
+    assert paths and not os.path.exists(paths[0])
+
+
+def test_fetch_countries_rejects_empty_file(monkeypatch):
+    paths = []
+
+    def fake_run(cmd, *a, **kw):
+        paths.append(cmd[cmd.index("-o") + 1])
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(psiphon.shell, "run", fake_run)
+    with pytest.raises(ValueError, match="пуст"):
+        psiphon._fetch_countries()
+    assert paths and not os.path.exists(paths[0])
+
+
+def test_fetch_countries_rejects_oversized_file(monkeypatch):
+    paths = []
+    monkeypatch.setattr(psiphon, "_MAX_SERVER_LIST_SIZE", 8)
+
+    def fake_run(cmd, *a, **kw):
+        tmp = cmd[cmd.index("-o") + 1]
+        paths.append(tmp)
+        with open(tmp, "wb") as fh:
+            fh.write(b"x" * 9)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(psiphon.shell, "run", fake_run)
+    with pytest.raises(ValueError, match="лимит размера"):
+        psiphon._fetch_countries()
+    assert paths and not os.path.exists(paths[0])
+
+
+def test_list_countries_fresh_cache_skips_fetch(monkeypatch):
+    path = psiphon._countries_cache_path()
+    _countries.write_country_cache(path, ["de", "US"])
+
+    def boom():
+        raise AssertionError("fetch must not be called")
+
+    monkeypatch.setattr(psiphon, "_fetch_countries", boom)
+    result = psiphon.list_countries()
+    assert [c for c, _ in result] == ["DE", "US"]
+
+
+def test_list_countries_fetch_success_writes_cache(monkeypatch):
+    monkeypatch.setattr(psiphon, "_fetch_countries",
+                        lambda: {"de", "US"})
+    result = psiphon.list_countries()
+    assert [c for c, _ in result] == ["DE", "US"]
+    codes, fresh = _countries.read_country_cache(
+        psiphon._countries_cache_path())
+    assert (codes, fresh) == (["DE", "US"], True)
+
+
+def test_list_countries_returns_fetched_when_cache_write_fails(
+        monkeypatch, capsys):
+    monkeypatch.setattr(psiphon, "_fetch_countries", lambda: {"DE"})
+    monkeypatch.setattr(
+        _countries, "write_country_cache",
+        lambda *a, **k: (_ for _ in ()).throw(OSError("read-only")))
+
+    result = psiphon.list_countries()
+
+    assert [c for c, _ in result] == ["DE"]
+    assert "кэш не записан" in capsys.readouterr().out
+
+
+def test_list_countries_fetch_error_uses_stale_cache(monkeypatch, capsys):
+    path = psiphon._countries_cache_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({"updated": 0, "codes": ["FR"]}, fh)
+
+    def fail():
+        raise ValueError("SERVER_LIST_KEY устарел: signingPublicKeyDigest "
+                         "не совпадает")
+
+    monkeypatch.setattr(psiphon, "_fetch_countries", fail)
+    result = psiphon.list_countries()
+    assert [c for c, _ in result] == ["FR"]
+    out = " ".join(capsys.readouterr().out.split())
+    assert "SERVER_LIST_KEY устарел" in out
+
+
+def test_list_countries_fetch_error_without_cache_uses_hardcoded(
+        monkeypatch, capsys):
+    def fail():
+        raise ValueError("подпись server list не прошла проверку")
+
+    monkeypatch.setattr(psiphon, "_fetch_countries", fail)
+    assert psiphon.list_countries() == psiphon.COUNTRIES
+    out = " ".join(capsys.readouterr().out.split())
+    assert "подпись server list не прошла проверку" in out
+
+
+def test_list_countries_warns_safely_on_markup_in_reason(
+        monkeypatch, capsys):
+    monkeypatch.setattr(
+        psiphon, "_fetch_countries",
+        lambda: (_ for _ in ()).throw(RuntimeError("[/red]")))
+
+    assert psiphon.list_countries() == psiphon.COUNTRIES
+    assert "[/red]" in capsys.readouterr().out

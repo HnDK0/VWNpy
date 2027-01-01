@@ -96,6 +96,10 @@ def test_remove(monkeypatch, tmp_path):
     monkeypatch.setattr(tor, "CONFIG", str(tmp_path / "torrc"))
     with open(tor.CONFIG, "w") as f:
         f.write("SocksPort 40003\n")
+    cache = tor._countries_cache_path()
+    os.makedirs(os.path.dirname(cache), exist_ok=True)
+    with open(cache, "w", encoding="utf-8") as fh:
+        fh.write("{}")
     calls = []
     def fake_run(cmd, *a, **kw):
         calls.append(cmd)
@@ -105,6 +109,7 @@ def test_remove(monkeypatch, tmp_path):
     tor.remove()
 
     assert not os.path.isfile(tor.CONFIG)
+    assert not os.path.isfile(cache)
     flat = [" ".join(c) for c in calls]
     assert any("stop" in c for c in flat)
     assert any("remove" in c or "purge" in c for c in flat)
@@ -128,10 +133,41 @@ def test_change_country(monkeypatch, tmp_path):
     assert any("restart" in str(c) for c in calls)
 
 
+def _cookie_data():
+    return bytes(range(32))
+
+
+class _FakeStream:
+    def __init__(self, sock):
+        self.sock = sock
+
+    def readline(self, size=-1):
+        buf = self.sock._buf
+        if not buf:
+            return b""
+        limit = len(buf) if size is None or size < 0 else min(len(buf), size)
+        idx = buf.find(b"\n", 0, limit)
+        if idx != -1:
+            line = buf[:idx + 1]
+            self.sock._buf = buf[idx + 1:]
+            return line
+        if 0 <= size < len(buf):
+            line = buf[:size]
+            self.sock._buf = buf[size:]
+            return line
+        self.sock._buf = b""
+        return buf
+
+    def close(self):
+        pass
+
+
 class _FakeControlSocket:
-    def __init__(self, replies):
+    def __init__(self, exchanges):
+        self.exchanges = list(exchanges)
         self.sent = b""
-        self._replies = list(replies)
+        self._buf = b""
+        self.closed = False
 
     def __enter__(self):
         return self
@@ -139,48 +175,253 @@ class _FakeControlSocket:
     def __exit__(self, *a):
         return False
 
+    def close(self):
+        self.closed = True
+
     def sendall(self, data):
         self.sent += data
+        for line in data.decode("utf-8").splitlines():
+            if not line or line == "QUIT":
+                continue
+            if not self.exchanges:
+                raise AssertionError(f"unexpected command {line!r}")
+            prefix, reply = self.exchanges.pop(0)
+            if not line.startswith(prefix):
+                raise AssertionError(
+                    f"expected command {prefix!r}, got {line!r}")
+            if reply is None:
+                self.closed = True
+            else:
+                self._buf += reply
 
     def makefile(self, mode):
-        return io.BytesIO(b"\r\n".join(self._replies) + b"\r\n")
+        return _FakeStream(self)
+
+    @property
+    def all_sent(self):
+        return self.sent.decode("utf-8")
 
 
-def test_renew_circuit(monkeypatch, tmp_path):
+_PROTOCOL_NULL = (
+    b"250-PROTOCOLINFO 1\r\n"
+    b"250-AUTH METHODS=NULL\r\n"
+    b"250-VERSION Tor=\"0.4.8.0\"\r\n"
+    b"250 OK\r\n")
+
+
+def _protocol_cookie(cookie_file):
+    return (
+        b"250-PROTOCOLINFO 1\r\n"
+        b"250-AUTH METHODS=COOKIE,SAFECOOKIE,NULL COOKIEFILE=\""
+        + str(cookie_file).encode() + b"\"\r\n"
+        b"250-VERSION Tor=\"0.4.8.0\"\r\n"
+        b"250 OK\r\n")
+
+
+def _connect_factory(monkeypatch, socks):
     import socket
-    sock = _FakeControlSocket([b"250 OK", b"250 OK"])
-    monkeypatch.setattr(socket, "create_connection", lambda *a, **k: sock)
+    from collections import deque
+    queue = deque(socks)
+    created = []
+
+    def fake_create(*a, **k):
+        sock = queue.popleft()
+        created.append(sock)
+        return sock
+
+    monkeypatch.setattr(socket, "create_connection", fake_create)
+    return created
+
+
+def test_renew_circuit_null_auth(monkeypatch, tmp_path):
+    sock = _FakeControlSocket([
+        ("PROTOCOLINFO 1", _PROTOCOL_NULL),
+        ("AUTHENTICATE", b"250 OK\r\n"),
+        ("SIGNAL NEWNYM", b"250 OK\r\n"),
+    ])
+    _connect_factory(monkeypatch, [sock])
     monkeypatch.setattr(tor, "COOKIE_FILE", str(tmp_path / "missing-cookie"))
     tor.renew_circuit()
-    assert sock.sent.startswith(b"AUTHENTICATE")
-    assert b"SIGNAL NEWNYM" in sock.sent
+    assert sock.all_sent.startswith("PROTOCOLINFO 1\r\nAUTHENTICATE\r\n")
+    assert "SIGNAL NEWNYM" in sock.all_sent
+
+
+def test_renew_circuit_null_auth_ignores_stale_cookie(monkeypatch, tmp_path):
+    cookie = tmp_path / "control_auth_cookie"
+    cookie.write_bytes(_cookie_data())
+    sock = _FakeControlSocket([
+        ("PROTOCOLINFO 1", _PROTOCOL_NULL),
+        ("AUTHENTICATE", b"250 OK\r\n"),
+        ("SIGNAL NEWNYM", b"250 OK\r\n"),
+    ])
+    _connect_factory(monkeypatch, [sock])
+    monkeypatch.setattr(tor, "COOKIE_FILE", str(cookie))
+    tor.renew_circuit()
+    assert "AUTHENTICATE\r\n" in sock.all_sent
+    assert _cookie_data().hex() not in sock.all_sent
 
 
 def test_renew_circuit_uses_cookie(monkeypatch, tmp_path):
-    import socket
     cookie = tmp_path / "control_auth_cookie"
-    cookie.write_bytes(b"\x01\xab")
-    sock = _FakeControlSocket([b"250 OK", b"250 OK"])
-    monkeypatch.setattr(socket, "create_connection", lambda *a, **k: sock)
-    monkeypatch.setattr(tor, "COOKIE_FILE", str(cookie))
+    cookie.write_bytes(_cookie_data())
+    sock = _FakeControlSocket([
+        ("PROTOCOLINFO 1", _protocol_cookie(cookie)),
+        ("AUTHENTICATE " + _cookie_data().hex(), b"250 OK\r\n"),
+        ("SIGNAL NEWNYM", b"250 OK\r\n"),
+    ])
+    _connect_factory(monkeypatch, [sock])
+    monkeypatch.setattr(tor, "COOKIE_FILE", str(tmp_path / "missing-cookie"))
+    monkeypatch.setattr(tor, "COOKIE_FILES", (str(cookie),))
     tor.renew_circuit()
-    assert sock.sent.startswith(b"AUTHENTICATE 01ab\r\n")
+    assert sock.sent.startswith(
+        f"PROTOCOLINFO 1\r\nAUTHENTICATE {_cookie_data().hex()}\r\n".encode())
     assert b"SIGNAL NEWNYM" in sock.sent
 
 
+def test_renew_circuit_ignores_cookie_wrong_length(monkeypatch, tmp_path):
+    cookie = tmp_path / "control_auth_cookie"
+    cookie.write_bytes(b"\x01\xab")
+    sock = _FakeControlSocket([
+        ("PROTOCOLINFO 1", _protocol_cookie(cookie)),
+        ("AUTHENTICATE", b"250 OK\r\n"),
+        ("SIGNAL NEWNYM", b"250 OK\r\n"),
+    ])
+    _connect_factory(monkeypatch, [sock])
+    monkeypatch.setattr(tor, "COOKIE_FILE", str(tmp_path / "missing-cookie"))
+    monkeypatch.setattr(tor, "COOKIE_FILES", (str(cookie),))
+    tor.renew_circuit()
+    assert "AUTHENTICATE\r\n" in sock.all_sent
+    assert "01ab" not in sock.all_sent
+
+
+def test_renew_circuit_ignores_cookie_outside_allowed_files(
+        monkeypatch, tmp_path):
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    secret = tmp_path / "secret"
+    secret.write_bytes(_cookie_data())
+    sock = _FakeControlSocket([
+        ("PROTOCOLINFO 1", _protocol_cookie(secret)),
+        ("AUTHENTICATE", b"250 OK\r\n"),
+        ("SIGNAL NEWNYM", b"250 OK\r\n"),
+    ])
+    _connect_factory(monkeypatch, [sock])
+    monkeypatch.setattr(tor, "COOKIE_FILE", str(allowed / "missing-cookie"))
+    monkeypatch.setattr(tor, "COOKIE_FILES", (str(allowed / "missing-cookie"),))
+    tor.renew_circuit()
+    assert "AUTHENTICATE\r\n" in sock.all_sent
+    assert _cookie_data().hex() not in sock.all_sent
+
+
+def test_cookie_path_allowlist_blocks_traversal_symlink_relative(
+        monkeypatch, tmp_path):
+    allowed = tmp_path / "allowed_cookie"
+    allowed.write_bytes(_cookie_data())
+    secret = tmp_path / "secret"
+    secret.write_bytes(_cookie_data())
+    link = tmp_path / "link_cookie"
+    link.symlink_to(secret)
+    monkeypatch.setattr(tor, "COOKIE_FILES", (str(allowed), str(link)))
+    monkeypatch.chdir(tmp_path)
+
+    assert tor._cookie_path_allowed(str(allowed)) is True
+    assert tor._cookie_path_allowed(str(allowed) + "/../secret") is False
+    assert tor._cookie_path_allowed(str(link)) is False
+    assert tor._cookie_path_allowed("secret") is False
+
+
+def test_cookie_path_allowlist_production_paths():
+    assert tor._cookie_path_allowed("/var/lib/tor/control_auth_cookie") is True
+    assert tor._cookie_path_allowed("/run/tor/control.authcookie") is True
+    assert tor._cookie_path_allowed("/var/run/tor/control.authcookie") is True
+
+
+def test_renew_circuit_missing_cookie_falls_back_to_null(
+        monkeypatch, tmp_path):
+    missing = tmp_path / "missing_cookie"
+    sock = _FakeControlSocket([
+        ("PROTOCOLINFO 1", _protocol_cookie(missing)),
+        ("AUTHENTICATE", b"250 OK\r\n"),
+        ("SIGNAL NEWNYM", b"250 OK\r\n"),
+    ])
+    _connect_factory(monkeypatch, [sock])
+    monkeypatch.setattr(tor, "COOKIE_FILE", str(missing))
+    monkeypatch.setattr(tor, "COOKIE_FILES", (str(missing),))
+    tor.renew_circuit()
+    assert "AUTHENTICATE\r\n" in sock.all_sent
+
+
+def test_renew_circuit_retries_515_cookie_then_null(monkeypatch, tmp_path):
+    cookie = tmp_path / "control_auth_cookie"
+    cookie.write_bytes(_cookie_data())
+    first = _FakeControlSocket([
+        ("PROTOCOLINFO 1", _protocol_cookie(cookie)),
+        ("AUTHENTICATE " + _cookie_data().hex(),
+         b"515 Authentication required\r\n"),
+    ])
+    second = _FakeControlSocket([
+        ("PROTOCOLINFO 1", _protocol_cookie(cookie)),
+        ("AUTHENTICATE", b"250 OK\r\n"),
+        ("SIGNAL NEWNYM", b"250 OK\r\n"),
+    ])
+    created = _connect_factory(monkeypatch, [first, second])
+    monkeypatch.setattr(tor, "COOKIE_FILE", str(tmp_path / "missing-cookie"))
+    monkeypatch.setattr(tor, "COOKIE_FILES", (str(cookie),))
+    tor.renew_circuit()
+    assert len(created) == 2
+    assert first.closed
+    assert "AUTHENTICATE " + _cookie_data().hex() in first.all_sent
+    assert "AUTHENTICATE\r\n" in second.all_sent
+
+
+def test_renew_circuit_fails_when_both_auth_methods_fail(
+        monkeypatch, tmp_path):
+    cookie = tmp_path / "control_auth_cookie"
+    cookie.write_bytes(_cookie_data())
+    first = _FakeControlSocket([
+        ("PROTOCOLINFO 1", _protocol_cookie(cookie)),
+        ("AUTHENTICATE " + _cookie_data().hex(),
+         b"515 Authentication required\r\n"),
+    ])
+    second = _FakeControlSocket([
+        ("PROTOCOLINFO 1", _protocol_cookie(cookie)),
+        ("AUTHENTICATE", b"515 Authentication required\r\n"),
+    ])
+    _connect_factory(monkeypatch, [first, second])
+    monkeypatch.setattr(tor, "COOKIE_FILE", str(tmp_path / "missing-cookie"))
+    monkeypatch.setattr(tor, "COOKIE_FILES", (str(cookie),))
+    with pytest.raises(RuntimeError, match="authentication"):
+        tor.renew_circuit()
+
+
 def test_renew_circuit_raises_on_auth_failure(monkeypatch, tmp_path):
-    import socket
-    sock = _FakeControlSocket([b"515 Authentication required"])
-    monkeypatch.setattr(socket, "create_connection", lambda *a, **k: sock)
+    sock = _FakeControlSocket([
+        ("PROTOCOLINFO 1", _PROTOCOL_NULL),
+        ("AUTHENTICATE", b"515 Authentication required\r\n"),
+    ])
+    _connect_factory(monkeypatch, [sock])
+    monkeypatch.setattr(tor, "COOKIE_FILE", str(tmp_path / "missing-cookie"))
+    with pytest.raises(RuntimeError, match="authentication"):
+        tor.renew_circuit()
+
+
+def test_renew_circuit_raises_on_protocolinfo_failure(monkeypatch, tmp_path):
+    sock = _FakeControlSocket([
+        ("PROTOCOLINFO 1", b"515 Authentication required\r\n"),
+    ])
+    _connect_factory(monkeypatch, [sock])
     monkeypatch.setattr(tor, "COOKIE_FILE", str(tmp_path / "missing-cookie"))
     with pytest.raises(RuntimeError, match="authentication"):
         tor.renew_circuit()
 
 
 def test_renew_circuit_raises_on_newnym_failure(monkeypatch, tmp_path):
-    import socket
-    sock = _FakeControlSocket([b"250 OK", b"552 Unrecognized signal"])
-    monkeypatch.setattr(socket, "create_connection", lambda *a, **k: sock)
+    sock = _FakeControlSocket([
+        ("PROTOCOLINFO 1", _PROTOCOL_NULL),
+        ("AUTHENTICATE", b"250 OK\r\n"),
+        ("SIGNAL NEWNYM", b"552 Unrecognized signal\r\n"),
+    ])
+    _connect_factory(monkeypatch, [sock])
     monkeypatch.setattr(tor, "COOKIE_FILE", str(tmp_path / "missing-cookie"))
     with pytest.raises(RuntimeError, match="NEWNYM"):
         tor.renew_circuit()
@@ -621,3 +862,406 @@ def test_tor_missing_domains_file_clears_split_mode(monkeypatch, tmp_path):
     config.vwn_conf_set("TOR_TUNNEL_MODE", "Split")
     tor._apply_domains()
     assert config.vwn_conf_get("TOR_TUNNEL_MODE") is None
+
+
+# ── Динамический список стран ─────────────────────────────────
+
+import json
+import subprocess
+
+from vwn.modules import _countries
+
+
+def test_parse_reply_dash_data_and_errors():
+    import io
+    code, items, final = tor._read_reply(io.BytesIO(
+        b"250-ip-to-country/1.2.3.4=de\r\n250 OK\r\n"))
+    assert code == 250
+    assert items == [("ip-to-country/1.2.3.4=de", None)]
+    assert final == "OK"
+
+    code, items, final = tor._read_reply(io.BytesIO(
+        b"250+ns/all=\r\nr first\r\ns Exit Running Valid\r\n.\r\n"
+        b"250 OK\r\n"))
+    assert code == 250
+    assert items == [("ns/all=", "r first\ns Exit Running Valid")]
+    assert final == "OK"
+
+    for raw, expected in [
+        (b"551 Unable to get info\r\n", 551),
+        (b"552 Unrecognized key\r\n", 552),
+        (b"250 OK\r\n", 250),
+    ]:
+        code, items, final = tor._read_reply(io.BytesIO(raw))
+        assert code == expected
+        assert items == []
+
+
+def test_read_reply_rejects_oversized_line_and_reply(monkeypatch):
+    import io
+    monkeypatch.setattr(tor, "_MAX_CONTROL_LINE", 64)
+    with pytest.raises(RuntimeError, match="длинная строка"):
+        tor._read_reply(io.BytesIO(b"250-" + b"x" * 100 + b"\r\n"))
+    monkeypatch.setattr(tor, "_MAX_CONTROL_LINE", 1024)
+    monkeypatch.setattr(tor, "_MAX_CONTROL_REPLY_SIZE", 8)
+    with pytest.raises(RuntimeError, match="большой ответ"):
+        tor._read_reply(io.BytesIO(b"250-a=b\r\n250 OK\r\n"))
+    monkeypatch.setattr(tor, "_MAX_CONTROL_REPLY_SIZE", 1024)
+    monkeypatch.setattr(tor, "_MAX_CONTROL_LINES", 2)
+    with pytest.raises(RuntimeError, match="много строк"):
+        tor._read_reply(io.BytesIO(b"250-a=1\r\n250-b=2\r\n250 OK\r\n"))
+
+
+def test_read_reply_errors_on_eof_incomplete_and_mismatched_code():
+    import io
+    with pytest.raises(RuntimeError, match="соединение закрыто"):
+        tor._read_reply(io.BytesIO(b""))
+    with pytest.raises(RuntimeError, match="data-ответе"):
+        tor._read_reply(io.BytesIO(b"250+ns/all=\r\nr line\r\n"))
+    with pytest.raises(RuntimeError, match="несогласованный код"):
+        tor._read_reply(io.BytesIO(b"250-a=b\r\n551 c\r\n"))
+
+
+def _ns_entry(nick, ip, orport, flags):
+    return (f"r {nick} AAAA BBBB 2027-01-01 00:00:00 {ip} {orport} 9030\n"
+            f"s {' '.join(flags)}\n")
+
+
+def _getinfo_reply(values):
+    lines = []
+    for key, value in values.items():
+        lines.append(f"250-{key}={value}\r\n")
+    lines.append("250 OK\r\n")
+    return "".join(lines).encode()
+
+
+def test_countries_from_control_filters_and_lowercase(monkeypatch):
+    ns = (
+        _ns_entry("good1", "10.0.0.1", "9001", ["Exit", "Running", "Valid"])
+        + _ns_entry("bad", "10.0.0.2", "9001",
+                    ["Exit", "Running", "Valid", "BadExit"])
+        + _ns_entry("no_orport", "10.0.0.3", "0",
+                    ["Exit", "Running", "Valid"])
+        + _ns_entry("not_running", "10.0.0.4", "9001", ["Exit", "Valid"])
+        + _ns_entry("good2", "10.0.0.5", "9001", ["Exit", "Running", "Valid"])
+        + _ns_entry("a1", "10.0.0.6", "9001", ["Exit", "Running", "Valid"])
+        + _ns_entry("unknown", "10.0.0.7", "9001", ["Exit", "Running", "Valid"])
+        + _ns_entry("xz", "10.0.0.8", "9001", ["Exit", "Running", "Valid"])
+    ).encode()
+    sock = _FakeControlSocket([
+        ("PROTOCOLINFO 1", _PROTOCOL_NULL),
+        ("AUTHENTICATE", b"250 OK\r\n"),
+        ("GETINFO ip-to-country/ipv4-available",
+         _getinfo_reply({"ip-to-country/ipv4-available": "1"})),
+        ("GETINFO ns/all",
+         b"250+ns/all=\r\n" + ns + b".\r\n250 OK\r\n"),
+        ("GETINFO ip-to-country/10.0.0.1 ip-to-country/10.0.0.5 "
+         "ip-to-country/10.0.0.6 ip-to-country/10.0.0.7 "
+         "ip-to-country/10.0.0.8",
+         _getinfo_reply({
+             "ip-to-country/10.0.0.1": "de",
+             "ip-to-country/10.0.0.5": "us",
+             "ip-to-country/10.0.0.6": "a1",
+             "ip-to-country/10.0.0.7": "??",
+             "ip-to-country/10.0.0.8": "xz",
+         })),
+    ])
+    _connect_factory(monkeypatch, [sock])
+    monkeypatch.setattr(tor.shell, "port_listening", lambda *a, **k: True)
+    monkeypatch.setattr(tor, "COOKIE_FILE", "/nonexistent-cookie")
+    assert tor._countries_from_control() == {"DE", "US"}
+
+
+def test_exit_ips_handles_a_line_between_r_and_s():
+    ns = (
+        "r n1 AAAA BBBB 2027-01-01 00:00:00 10.0.0.1 9001 9030\n"
+        "a [2001:db8::1]:9001\n"
+        "s Exit Running Valid\n"
+    )
+    assert tor._exit_ips_from_ns(ns) == ["10.0.0.1"]
+
+
+def test_countries_from_control_batch_error_falls_back_to_single(
+        monkeypatch):
+    ns = (
+        _ns_entry("n1", "10.0.0.1", "9001", ["Exit", "Running", "Valid"])
+        + _ns_entry("n2", "10.0.0.2", "9001", ["Exit", "Running", "Valid"])
+    ).encode()
+    sock = _FakeControlSocket([
+        ("PROTOCOLINFO 1", _PROTOCOL_NULL),
+        ("AUTHENTICATE", b"250 OK\r\n"),
+        ("GETINFO ip-to-country/ipv4-available",
+         _getinfo_reply({"ip-to-country/ipv4-available": "1"})),
+        ("GETINFO ns/all",
+         b"250+ns/all=\r\n" + ns + b".\r\n250 OK\r\n"),
+        ("GETINFO ip-to-country/10.0.0.1 ip-to-country/10.0.0.2",
+         b"552 Unrecognized key\r\n"),
+        ("GETINFO ip-to-country/10.0.0.1",
+         b"551 Unable to get info\r\n"),
+        ("GETINFO ip-to-country/10.0.0.2",
+         _getinfo_reply({"ip-to-country/10.0.0.2": "fr"})),
+    ])
+    _connect_factory(monkeypatch, [sock])
+    monkeypatch.setattr(tor.shell, "port_listening", lambda *a, **k: True)
+    monkeypatch.setattr(tor, "COOKIE_FILE", "/nonexistent-cookie")
+    assert tor._countries_from_control() == {"FR"}
+
+
+def test_countries_from_control_unavailable_ipv4(monkeypatch):
+    sock = _FakeControlSocket([
+        ("PROTOCOLINFO 1", _PROTOCOL_NULL),
+        ("AUTHENTICATE", b"250 OK\r\n"),
+        ("GETINFO ip-to-country/ipv4-available",
+         _getinfo_reply({"ip-to-country/ipv4-available": "0"})),
+    ])
+    _connect_factory(monkeypatch, [sock])
+    monkeypatch.setattr(tor.shell, "port_listening", lambda *a, **k: True)
+    monkeypatch.setattr(tor, "COOKIE_FILE", "/nonexistent-cookie")
+    with pytest.raises(RuntimeError, match="ip-to-country"):
+        tor._countries_from_control()
+
+
+def test_fetch_onionoo_countries_filters(monkeypatch):
+    payload = {
+        "relays": [
+            {"country": "DE", "flags": ["Exit", "Running"]},
+            {"country": "us", "flags": ["Exit", "Running"]},
+            {"country": "FR", "flags": ["Exit", "BadExit"]},
+            {"country": "xz", "flags": ["Exit"]},
+            {"country": "A1", "flags": ["Exit"]},
+            {"country": "??", "flags": ["Exit"]},
+            {"country": None, "flags": ["Exit"]},
+            {"flags": ["Exit"]},
+        ]
+    }
+    calls = []
+
+    def fake_run(cmd, *a, **kw):
+        calls.append(cmd)
+        return type("R", (), {
+            "returncode": 0, "stdout": json.dumps(payload), "stderr": ""})()
+
+    monkeypatch.setattr(tor.shell, "run", fake_run)
+    assert tor._fetch_onionoo_countries() == {"DE", "US"}
+    assert calls and "curl" in calls[0]
+    assert any("onionoo.torproject.org" in str(x) for x in calls[0])
+    assert any("flag=Exit" in str(x) for x in calls[0])
+    assert calls[0][calls[0].index("--max-filesize") + 1] == str(
+        tor.ONIONOO_MAX_SIZE)
+
+
+def test_fetch_onionoo_countries_empty_or_error(monkeypatch):
+    def fake_run(cmd, *a, **kw):
+        return type("R", (), {
+            "returncode": 0, "stdout": json.dumps({"relays": []}),
+            "stderr": ""})()
+
+    monkeypatch.setattr(tor.shell, "run", fake_run)
+    with pytest.raises(RuntimeError):
+        tor._fetch_onionoo_countries()
+
+    def fail_run(cmd, *a, **kw):
+        return type("R", (), {"returncode": 22, "stdout": "",
+                              "stderr": "curl: (22) 403"})()
+
+    monkeypatch.setattr(tor.shell, "run", fail_run)
+    with pytest.raises(RuntimeError, match="curl exit 22"):
+        tor._fetch_onionoo_countries()
+
+    def bad_json(cmd, *a, **kw):
+        return type("R", (), {"returncode": 0, "stdout": "not json",
+                              "stderr": ""})()
+
+    monkeypatch.setattr(tor.shell, "run", bad_json)
+    with pytest.raises(RuntimeError, match="JSON"):
+        tor._fetch_onionoo_countries()
+
+
+def test_fetch_onionoo_countries_rejects_oversized(monkeypatch):
+    monkeypatch.setattr(tor, "ONIONOO_MAX_SIZE", 10)
+
+    def fake_run(cmd, *a, **kw):
+        return type("R", (), {
+            "returncode": 0, "stdout": json.dumps({"relays": [{"country": "DE"}]}),
+            "stderr": ""})()
+
+    monkeypatch.setattr(tor.shell, "run", fake_run)
+    with pytest.raises(RuntimeError, match="большой ответ"):
+        tor._fetch_onionoo_countries()
+
+
+def test_list_countries_prefers_control_and_writes_cache(monkeypatch):
+    cache = tor._countries_cache_path()
+    _countries.write_country_cache(cache, ["FR"])
+    monkeypatch.setattr(tor.shell, "port_listening", lambda *a, **k: True)
+    monkeypatch.setattr(tor, "_countries_from_control", lambda: {"de"})
+
+    def boom():
+        raise AssertionError("onionoo must not be called")
+
+    monkeypatch.setattr(tor, "_fetch_onionoo_countries", boom)
+    result = tor.list_countries()
+    assert [c for c, _ in result] == ["DE"]
+    codes, fresh = _countries.read_country_cache(cache)
+    assert (codes, fresh) == (["DE"], True)
+
+
+def test_list_countries_fresh_cache_no_control_no_network(monkeypatch):
+    cache = tor._countries_cache_path()
+    _countries.write_country_cache(cache, ["us", "de"])
+    monkeypatch.setattr(tor.shell, "port_listening", lambda *a, **k: False)
+
+    def boom(*a, **k):
+        raise AssertionError("network must not be called")
+
+    monkeypatch.setattr(tor.shell, "run", boom)
+    monkeypatch.setattr(tor, "_fetch_onionoo_countries", boom)
+    result = tor.list_countries()
+    assert [c for c, _ in result] == ["DE", "US"]
+
+
+def test_list_countries_falls_back_to_onionoo_and_updates_cache(monkeypatch):
+    cache = tor._countries_cache_path()
+    monkeypatch.setattr(tor.shell, "port_listening", lambda *a, **k: False)
+    monkeypatch.setattr(tor, "_fetch_onionoo_countries", lambda: {"US"})
+    result = tor.list_countries()
+    assert [c for c, _ in result] == ["US"]
+    codes, fresh = _countries.read_country_cache(cache)
+    assert (codes, fresh) == (["US"], True)
+
+
+def test_list_countries_returns_control_result_when_cache_write_fails(
+        monkeypatch, capsys):
+    monkeypatch.setattr(tor.shell, "port_listening", lambda *a, **k: True)
+    monkeypatch.setattr(tor, "_countries_from_control", lambda: {"de"})
+    monkeypatch.setattr(tor, "_fetch_onionoo_countries",
+                        lambda: (_ for _ in ()).throw(
+                            AssertionError("onionoo must not be called")))
+    monkeypatch.setattr(
+        _countries, "write_country_cache",
+        lambda *a, **k: (_ for _ in ()).throw(OSError("read-only")))
+
+    result = tor.list_countries()
+
+    assert [c for c, _ in result] == ["DE"]
+    assert "кэш не записан" in capsys.readouterr().out
+
+
+def test_list_countries_returns_onionoo_result_when_cache_write_fails(
+        monkeypatch, capsys):
+    monkeypatch.setattr(tor.shell, "port_listening", lambda *a, **k: False)
+    monkeypatch.setattr(tor, "_fetch_onionoo_countries", lambda: {"us"})
+    monkeypatch.setattr(
+        _countries, "write_country_cache",
+        lambda *a, **k: (_ for _ in ()).throw(OSError("read-only")))
+
+    result = tor.list_countries()
+
+    assert [c for c, _ in result] == ["US"]
+    assert "кэш не записан" in capsys.readouterr().out
+
+
+def test_list_countries_control_failure_uses_onionoo(monkeypatch):
+    cache = tor._countries_cache_path()
+    os.makedirs(os.path.dirname(cache), exist_ok=True)
+    with open(cache, "w", encoding="utf-8") as fh:
+        json.dump({"updated": 0, "codes": ["FR"]}, fh)
+    monkeypatch.setattr(tor.shell, "port_listening", lambda *a, **k: True)
+    monkeypatch.setattr(tor, "_countries_from_control",
+                        lambda: (_ for _ in ()).throw(
+                            RuntimeError("ip-to-country недоступен")))
+    fetched = []
+
+    def fake_onionoo():
+        fetched.append(1)
+        return {"DE"}
+
+    monkeypatch.setattr(tor, "_fetch_onionoo_countries", fake_onionoo)
+    result = tor.list_countries()
+    assert fetched == [1]
+    assert [c for c, _ in result] == ["DE"]
+
+
+def test_list_countries_error_uses_stale_cache(monkeypatch, capsys):
+    cache = tor._countries_cache_path()
+    os.makedirs(os.path.dirname(cache), exist_ok=True)
+    with open(cache, "w", encoding="utf-8") as fh:
+        json.dump({"updated": 0, "codes": ["FR"]}, fh)
+    monkeypatch.setattr(tor.shell, "port_listening", lambda *a, **k: False)
+    monkeypatch.setattr(tor, "_fetch_onionoo_countries",
+                        lambda: (_ for _ in ()).throw(
+                            RuntimeError("onionoo: curl exit 22")))
+    result = tor.list_countries()
+    assert [c for c, _ in result] == ["FR"]
+    assert "curl exit 22" in capsys.readouterr().out
+
+
+def test_list_countries_error_without_cache_uses_hardcoded(
+        monkeypatch, capsys):
+    monkeypatch.setattr(tor.shell, "port_listening", lambda *a, **k: False)
+    monkeypatch.setattr(tor, "_fetch_onionoo_countries",
+                        lambda: (_ for _ in ()).throw(
+                            RuntimeError("onionoo: сеть недоступна")))
+    assert tor.list_countries() == tor.COUNTRIES
+    assert "сеть недоступна" in capsys.readouterr().out
+
+
+def test_list_countries_reports_control_and_onionoo_reasons(
+        monkeypatch, capsys):
+    monkeypatch.setattr(tor.shell, "port_listening", lambda *a, **k: True)
+    monkeypatch.setattr(tor, "_countries_from_control",
+                        lambda: (_ for _ in ()).throw(
+                            RuntimeError("control down")))
+    monkeypatch.setattr(tor, "_fetch_onionoo_countries",
+                        lambda: (_ for _ in ()).throw(
+                            RuntimeError("onionoo down")))
+
+    assert tor.list_countries() == tor.COUNTRIES
+
+    out = " ".join(capsys.readouterr().out.split())
+    assert "control down" in out and "onionoo down" in out
+
+
+def _install_fake_env(monkeypatch, tmp_path, calls):
+    monkeypatch.setattr(tor, "CONFIG", str(tmp_path / "torrc"))
+    monkeypatch.setattr(tor.shell, "port_listening", lambda *a, **k: True)
+    monkeypatch.setattr(tor, "add_outbound", lambda *a: None)
+    monkeypatch.setattr("vwn.cores.refresh.apply_tunnel_change", lambda: None)
+
+    class R:
+        returncode = 0
+        stdout = "/usr/bin/tor"
+        stderr = ""
+
+    def fake_run(cmd, *a, **kw):
+        calls.append(list(cmd))
+        return R()
+
+    monkeypatch.setattr(tor.shell, "run", fake_run)
+
+
+def test_install_skips_geoip_db_when_geoip_exists(monkeypatch, tmp_path):
+    calls = []
+    _install_fake_env(monkeypatch, tmp_path, calls)
+    orig_isfile = os.path.isfile
+    monkeypatch.setattr(
+        os.path, "isfile",
+        lambda p: True if p == tor.GEOIP_FILE else orig_isfile(p))
+
+    assert tor.install() is True
+    flat = [" ".join(c) for c in calls]
+    assert not any("tor-geoipdb" in c for c in flat)
+
+
+def test_install_installs_geoip_db_once_when_missing(monkeypatch, tmp_path):
+    calls = []
+    _install_fake_env(monkeypatch, tmp_path, calls)
+    orig_isfile = os.path.isfile
+    monkeypatch.setattr(
+        os.path, "isfile",
+        lambda p: False if p == tor.GEOIP_FILE else orig_isfile(p))
+
+    assert tor.install() is True
+    flat = [" ".join(c) for c in calls]
+    geoip_calls = [c for c in flat if "tor-geoipdb" in c]
+    assert len(geoip_calls) == 1

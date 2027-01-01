@@ -513,7 +513,9 @@ vwn close-80               Закрыть порт 80 в UFW (хук acme.sh)
 | `/usr/local/etc/xray/cdn_found_gcore.txt` | найденные/проверенные Gcore IP |
 | `/usr/local/etc/xray/relay.json`, `relay.conf` | relay-туннель |
 | `/usr/local/etc/xray/psiphon.json`, `psiphon_config.json`, `psiphon_country`, `psiphon_mode` | Psiphon |
+| `/usr/local/etc/xray/psiphon_countries.json` | кэш стран Psiphon (24 ч) |
 | `/usr/local/etc/xray/tor_domains.txt` | домены Tor (split) |
+| `/usr/local/etc/xray/tor_countries.json` | кэш стран Tor (24 ч) |
 | `/usr/local/etc/xray/.dns_configured` | маркер настройки DNS |
 
 </details>
